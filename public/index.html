@@ -46,10 +46,6 @@
 <script>
 const $ = s => document.querySelector(s);
 const esc = s => String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const API = (p,o) => fetch(p, Object.assign({credentials:'same-origin'},o)).then(async r=>{
-  if(r.status===401){ location.hash='#/login'; throw new Error('unauth'); }
-  const t = await r.text(); try{return JSON.parse(t)}catch(e){return {error:t}}
-});
 const L = {
   conf:{certain:'ודאי',probable:'סביר',uncertain:'לא ודאי'},
   rating:{1:'לא תקין',2:'חלקי',3:'תקין',4:'מצוין'},
