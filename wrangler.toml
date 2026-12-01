@@ -7,3 +7,14 @@ enabled = true
 
 [triggers]
 crons = ["*/5 * * * *"]
+
+# אחסון הנתונים (KV) — חייב להישאר בכל פריסה
+[[kv_namespaces]]
+binding = "QA_DATA"
+id = "92b0c129f35d47b2aa33a8c9d10dc8a7"
+
+# לאחר יצירת D1: הסר את ההערה והוסף את מזהה מסד הנתונים
+# [[d1_databases]]
+# binding = "DB"
+# database_name = "voice-qa"
+# database_id = "<D1_ID>"
