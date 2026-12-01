@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>לוח בקרה · בקרת איכות</title>
+<meta name="description" content="מערכת בקרת איכות לשיחות העוזר הקולי: ציונים, צ'קליסט וניתוח שיחות.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Assistant:wght@300;400;600;700&family=Frank+Ruhl+Libre:wght@500;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/assets/app.css">
+<style>
+  body{background:hsl(var(--background));color:hsl(var(--foreground));font-family:var(--font-body);-webkit-font-smoothing:antialiased}
+  .wrap{max-width:1180px;margin:0 auto;padding:24px 18px 60px}
+  .cardx{background:hsl(var(--card));border:1px solid hsl(var(--border));border-radius:var(--radius);box-shadow:0 1px 2px #0000000d}
+  .pill{display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:3px 10px;font-size:12px;font-weight:600}
+  .pill-green{background:hsl(var(--success-soft));color:hsl(var(--success))}
+  .pill-gold{background:hsl(var(--gold-soft));color:hsl(var(--gold))}
+  .pill-red{background:hsl(var(--danger-soft));color:hsl(var(--danger))}
+  .pill-muted{background:hsl(var(--muted));color:hsl(var(--muted-foreground))}
+  .btn{border:1px solid hsl(var(--border));background:hsl(var(--card));border-radius:calc(var(--radius) - 6px);padding:8px 14px;font:inherit;font-size:14px;cursor:pointer;color:inherit}
+  .btn:hover{background:hsl(var(--accent))}
+  .btn-primary{background:hsl(var(--primary));color:hsl(var(--primary-foreground));border-color:hsl(var(--primary))}
+  .btn-primary:hover{opacity:.92;background:hsl(var(--primary))}
+  .inp{border:1px solid hsl(var(--input));background:hsl(var(--card));border-radius:calc(var(--radius) - 6px);padding:9px 12px;font:inherit;font-size:14px;color:inherit;width:100%}
+  table{width:100%;border-collapse:collapse}
+  th{text-align:right;font-size:12px;font-weight:600;color:hsl(var(--muted-foreground));padding:10px 12px;border-bottom:1px solid hsl(var(--border));white-space:nowrap}
+  td{padding:11px 12px;border-bottom:1px solid hsl(var(--border));font-size:14px}
+  tbody tr:hover{background:hsl(var(--accent)/.5);cursor:pointer}
+  .muted{color:hsl(var(--muted-foreground))}
+  .kpi-n{font-family:var(--font-heading);font-size:30px;line-height:1.1}
+  audio{width:100%;height:38px}
+  .turn{border:1px solid hsl(var(--border));border-radius:var(--radius);padding:14px;background:hsl(var(--card))}
+  .rate{display:flex;gap:6px;flex-wrap:wrap}
+  .rate button{border:1px solid hsl(var(--border));background:hsl(var(--card));border-radius:calc(var(--radius) - 8px);padding:6px 12px;font-size:13px;cursor:pointer;font-family:inherit}
+  .rate button.on{background:hsl(var(--primary));color:hsl(var(--primary-foreground));border-color:hsl(var(--primary))}
+  .tabs{display:flex;gap:6px;flex-wrap:wrap}
+  .tabs a{padding:7px 13px;border-radius:999px;font-size:14px;text-decoration:none;color:hsl(var(--muted-foreground));border:1px solid transparent}
+  .tabs a.on{background:hsl(var(--card));border-color:hsl(var(--border));color:hsl(var(--foreground));font-weight:600}
+  .login{max-width:380px;margin:14vh auto;padding:26px}
+  @media(max-width:640px){.hide-sm{display:none}.wrap{padding:16px 12px 50px}}
+</style>
+</head>
+<body>
+<div id="app" class="wrap"><div class="muted">טוען…</div></div>
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const API = (p,o) => fetch(p, Object.assign({credentials:'same-origin'},o)).then(async r=>{
+  if(r.status===401){ location.hash='#/login'; throw new Error('unauth'); }
+  const t = await r.text(); try{return JSON.parse(t)}catch(e){return {error:t}}
+});
+const L = {
+  conf:{certain:'ודאי',probable:'סביר',uncertain:'לא ודאי'},
+  rating:{1:'לא תקין',2:'חלקי',3:'תקין',4:'מצוין'},
+  issueType:{total_failure:'כשל מוחלט',wrong_answer:'תשובה שגויה',partial_answer:'תשובה חלקית',quality:'איכות',slow:'איטיות',technical:'תקלה טכנית'},
+  issueStatus:{new:'חדש',pending_investigation:'ממתין לבדיקה',investigating:'בבדיקה',pending_approval:'ממתין לאישור',approved:'מאושר',fixing:'בתיקון',testing:'בבדיקות',resolved:'נפתר',unresolved:'לא נפתר',rejected:'נדחה'},
+  fixStatus:{proposed:'מוצע',approved:'מאושר',rejected:'נדחה',applied:'הוטמע',verified:'אומת',failed:'נכשל'},
+  syncStatus:{running:'רץ',ok:'תקין',partial:'חלקי',failed:'נכשל'},
+  review:{new:'לא נבדקה',reviewed:'נבדקה'}
+};
+const dt = s => !s ? 'חסר' : new Date(s).toLocaleString('he-IL',{timeZone:'Asia/Jerusalem',day:'2-digit',month:'2-digit',year:'2-digit',hour:'2-digit',minute:'2-digit'});
+const dur = s => { if(s==null) return 'חסר'; const t=Math.round(+s); if(t<60) return t+' שנ׳'; const m=Math.floor(t/60), r=t%60; return m+' דק׳'+(r?' '+r+' שנ׳':''); };
+const sec = s => s==null||isNaN(s) ? 'חסר' : Number(s).toFixed(1)+' שנ׳';
+const ratePill = v => v==null?'<span class="pill pill-muted">לא דורג</span>':(v>=3.5?'<span class="pill pill-green">'+Number(v).toFixed(1)+'</span>':v>=2.5?'<span class="pill pill-gold">'+Number(v).toFixed(1)+'</span>':'<span class="pill pill-red">'+Number(v).toFixed(1)+'</span>');
+const mask = p => !p?'חסר':(String(p).length>5 ? String(p).slice(0,3)+'****'+String(p).slice(-2) : p);
+
+async function boot(){
+  const me = await API('/api/me').catch(()=>({authed:false}));
+  if(!me.authed){ renderLogin(); return; }
+  route();
+}
+window.addEventListener('hashchange', ()=>{ if(location.hash!=='#/login') route(); });
+
+function shell(active, body){
+  return `<div class="flex items-center justify-between gap-4 mb-6" style="display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap">
+    <div><h1 class="font-heading" style="font-size:26px;margin:0">בקרת איכות · העוזר הקולי</h1>
+    <p class="muted" style="margin:4px 0 0;font-size:13px">ניטור, דירוג וניתוח שיחות שלוחה 3</p></div>
+    <div style="display:flex;align-items:center;gap:10px">
+      <nav class="tabs">
+        <a href="#/" class="${active==='dash'?'on':''}">לוח בקרה</a>
+        <a href="#/calls" class="${active==='calls'?'on':''}">שיחות</a>
+        <a href="#/issues" class="${active==='issues'?'on':''}">תקלות</a>
+        <a href="#/fixes" class="${active==='fixes'?'on':''}">תיקונים</a>
+        <a href="#/sync" class="${active==='sync'?'on':''}">סנכרון</a>
+        <a href="#/export" class="${active==='export'?'on':''}">ייצוא</a>
+      </nav>
+      <button class="btn" onclick="logout()">יציאה</button>
+    </div>
+  </div>${body}`;
+}
+
+function renderLogin(){
+  document.getElementById('app').innerHTML = `
+  <div class="login cardx">
+    <h1 class="font-heading" style="margin:0 0 6px;font-size:24px">כניסה למערכת</h1>
+    <p class="muted" style="margin:0 0 16px;font-size:13px">הגישה מוגנת בסיסמה. הנתונים וההקלטות אינם פומביים.</p>
+    <form onsubmit="doLogin(event)">
+      <input class="inp" id="pw" type="password" placeholder="סיסמה" autocomplete="current-password" autofocus>
+      <button class="btn btn-primary" style="width:100%;margin-top:12px" type="submit">כניסה</button>
+      <p id="err" class="muted" style="color:hsl(var(--danger));font-size:13px;margin:10px 0 0"></p>
+    </form>
+  </div>`;
+}
+async function doLogin(e){
+  e.preventDefault();
+  const r = await fetch('/api/login',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:$('#pw').value})});
+  if(r.ok){ location.hash='#/'; boot(); } else { $('#err').textContent='סיסמה שגויה או יותר מדי ניסיונות'; }
+}
+async function logout(){ await fetch('/api/logout',{method:'POST',credentials:'same-origin'}); location.hash='#/login'; renderLogin(); }
+
+async function route(){
+  const h = location.hash.replace(/^#/,'') || '/';
+  const app = document.getElementById('app');
+  if(h.startsWith('/calls/')) return renderCall(decodeURIComponent(h.slice(7)));
+  if(h.startsWith('/calls')) return renderCalls();
+  if(h.startsWith('/issues')) return renderIssues();
+  if(h.startsWith('/fixes')) return renderFixes();
+  if(h.startsWith('/sync')) return renderSync();
+  if(h.startsWith('/export')) return renderExport();
+  return renderDash();
+}
+
+async function renderDash(){
+  const s = await API('/api/stats');
+  const max = Math.max(1, ...(s.by_day||[]).map(d=>d.n));
+  document.getElementById('app').innerHTML = shell('dash', `
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px">
+      ${[['שיחות',s.calls],['תורות',s.turns],['הקלטות מקושרות',s.recordings],['תורות עם נתון חסר',s.missing],['דירוגים',s.ratings],['תקלות פתוחות',s.issues]]
+        .map(([l,n])=>`<div class="cardx" style="padding:16px"><div class="kpi-n">${n}</div><div class="muted" style="font-size:13px;margin-top:4px">${l}</div></div>`).join('')}
+    </div>
+    <div style="display:grid;grid-template-columns:2fr 1fr;gap:12px;margin-top:16px" class="grid2">
+      <div class="cardx" style="padding:16px">
+        <h2 class="font-heading" style="font-size:17px;margin:0 0 12px">שיחות לפי יום</h2>
+        ${(s.by_day||[]).length?(s.by_day||[]).map(d=>`<div style="display:flex;align-items:center;gap:10px;margin:6px 0">
+          <span class="muted" style="width:76px;font-size:12px">${d.d}</span>
+          <div style="flex:1;height:9px;background:hsl(var(--muted));border-radius:99px;overflow:hidden"><div style="height:100%;width:${Math.round(d.n/max*100)}%;background:hsl(var(--primary))"></div></div>
+          <span class="muted" style="width:22px;text-align:left;font-size:12px">${d.n}</span></div>`).join(''):'<p class="muted">אין נתונים עדיין.</p>'}
+      </div>
+      <div class="cardx" style="padding:16px">
+        <h2 class="font-heading" style="font-size:17px;margin:0 0 12px">ודאות שיוך הקלטות</h2>
+        ${(s.confidence||[]).map(c=>`<div style="display:flex;justify-content:space-between;padding:7px 0;border-bottom:1px solid hsl(var(--border))">
+          <span>${L.conf[c.confidence]||c.confidence}</span><strong>${c.n}</strong></div>`).join('')}
+        <p class="muted" style="font-size:12px;margin:12px 0 0">שיוך "לא ודאי" מסומן במפורש ולא מוצג כעובדה.</p>
+      </div>
+    </div>`);
+}
+
+let callFilters = {search:'',from:'',to:'',rating:'',status:'',missing:''};
+async function renderCalls(){
+  const qs = new URLSearchParams(Object.entries(callFilters).filter(([,v])=>v)).toString();
+  const d = await API('/api/calls'+(qs?'?'+qs:''));
+  const rows = d.calls||[];
+  document.getElementById('app').innerHTML = shell('calls', `
+    <div class="cardx" style="padding:16px;margin-bottom:14px">
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap">
+        <div><h2 class="font-heading" style="font-size:20px;margin:0">שיחות</h2>
+          <p class="muted" style="margin:4px 0 0;font-size:13px">חיפוש בתמלולים ובמזהים, סינון ושליחה לבדיקה מרוכזת.</p></div>
+        <span class="pill pill-muted">${rows.length} שיחות בתצוגה</span>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:14px">
+        <input class="inp" style="flex:1;min-width:220px" placeholder="חיפוש חופשי בתמלולים, מספר שיחה או טלפון" value="${esc(callFilters.search)}" oninput="callFilters.search=this.value" onkeydown="if(event.key==='Enter')renderCalls()">
+        <input class="inp" style="width:150px" type="date" value="${esc(callFilters.from)}" aria-label="מתאריך" onchange="callFilters.from=this.value;renderCalls()">
+        <input class="inp" style="width:150px" type="date" value="${esc(callFilters.to)}" aria-label="עד תאריך" onchange="callFilters.to=this.value;renderCalls()">
+        <select class="inp" style="width:160px" onchange="callFilters.rating=this.value;renderCalls()">
+          <option value="">כל הדירוגים</option>
+          <option value="high" ${callFilters.rating==='high'?'selected':''}>מצוין (3.5 ומעלה)</option>
+          <option value="mid" ${callFilters.rating==='mid'?'selected':''}>בינוני</option>
+          <option value="low" ${callFilters.rating==='low'?'selected':''}>נמוך (מתחת ל־2.5)</option>
+          <option value="none" ${callFilters.rating==='none'?'selected':''}>ללא דירוג</option>
+        </select>
+        <select class="inp" style="width:180px" onchange="callFilters.missing=this.value;renderCalls()">
+          <option value="">כל המצבים</option>
+          <option value="1" ${callFilters.missing==='1'?'selected':''}>רק שיחות עם נתונים חסרים</option>
+        </select>
+        <button class="btn" onclick="callFilters={search:'',from:'',to:'',rating:'',status:'',missing:''};renderCalls()">איפוס סינון</button>
+      </div>
+    </div>
+    ${rows.length?`<div class="cardx" style="overflow:hidden"><table>
+      <thead><tr><th>תאריך</th><th class="hide-sm">טלפון</th><th>תורות</th><th class="hide-sm">משך</th><th>זמן תגובה</th><th>דירוג</th><th class="hide-sm">מצב</th></tr></thead>
+      <tbody>${rows.map(c=>`<tr onclick="location.hash='#/calls/${encodeURIComponent(c.call_id)}'">
+        <td>${dt(c.start_at)}</td><td class="hide-sm muted">${mask(c.phone)}</td><td>${c.turns_count}</td>
+        <td class="hide-sm">${dur(c.duration_sec)}</td><td>${sec(c.avg_response)}</td><td>${ratePill(c.avg_rating)}</td>
+        <td class="hide-sm">${c.data_missing?'<span class="pill pill-gold">נתונים חסרים</span>':'<span class="pill pill-green">מלא</span>'}</td></tr>`).join('')}
+      </tbody></table></div>`
+    :`<div class="cardx" style="padding:40px;text-align:center"><h3 class="font-heading" style="margin:0 0 6px">לא נמצאו שיחות</h3>
+      <p class="muted" style="margin:0">כשהנתונים ייובאו הן יופיעו כאן. אפשר גם לנקות את הסינון כדי לראות את כל השיחות.</p></div>`}
+  `);
+}
+
+async function renderCall(id){
+  const d = await API('/api/calls/'+encodeURIComponent(id));
+  if(d.error){ document.getElementById('app').innerHTML = shell('calls','<div class="cardx" style="padding:24px">שיחה לא נמצאה.</div>'); return; }
+  const c = d.call, turns = d.turns||[], apis = d.api_logs||[], ratings = d.ratings||[];
+  const missing = turns.filter(t=>t.data_missing);
+  document.getElementById('app').innerHTML = shell('calls', `
+    <a href="#/calls" class="muted" style="text-decoration:none;font-size:13px">→ חזרה לרשימת השיחות</a>
+    <div class="cardx" style="padding:18px;margin:12px 0">
+      <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px">
+        <div><h2 class="font-heading" style="font-size:20px;margin:0">שיחה ${esc(String(c.call_id).slice(0,10))}</h2>
+        <p class="muted" style="margin:6px 0 0;font-size:13px">${dt(c.start_at)} · ${mask(c.phone)} · ${dur(c.duration_sec)} · ${c.turns_count} תורות · ${c.api_calls_count||0} קריאות API</p></div>
+        <div>${ratePill(c.avg_rating)}</div>
+      </div>
+    </div>
+    <h3 class="font-heading" style="font-size:17px;margin:18px 0 10px">ציר זמן התורות</h3>
+    ${turns.map(t=>{
+      const cur = ratings.find(r=>r.turn_seq===t.seq && !r.superseded);
+      return `<div class="turn" style="margin-bottom:10px" data-seq="${t.seq}">
+        <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;align-items:center">
+          <strong>תור ${t.seq}</strong>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <span class="pill ${t.confidence==='certain'?'pill-green':t.confidence==='probable'?'pill-gold':'pill-muted'}">ודאות: ${L.conf[t.confidence]||t.confidence}</span>
+            ${t.data_missing?'<span class="pill pill-red">נתון חסר</span>':''}
+          </div>
+        </div>
+        <p class="muted" style="margin:6px 0 0;font-size:12px">${dt(t.enter_at)} · משך ${dur(t.duration_sec)} · תגובת API: ${sec(t.response_sec)}</p>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:10px" class="grid2">
+          <div><div class="muted" style="font-size:12px;font-weight:600;margin-bottom:4px">שאלת המשתמש</div>
+            <p style="margin:0;font-size:14px">${t.question_transcript?esc(t.question_transcript):'<span class="muted">תמלול חסר</span>'}</p>
+            ${t.question_path?`<audio controls preload="none" src="/audio?path=${encodeURIComponent(t.question_path)}" onerror="this.outerHTML='<span class=muted>ההקלטה אינה זמינה</span>'"></audio>`:'<p class="muted" style="font-size:12px;margin:6px 0 0">אין נתיב הקלטה</p>'}
+          </div>
+          <div><div class="muted" style="font-size:12px;font-weight:600;margin-bottom:4px">תשובת העוזר</div>
+            <p style="margin:0;font-size:14px">${t.answer_transcript?esc(t.answer_transcript):'<span class="muted">תמלול תשובה אינו זמין (הקובץ נמחק בימות)</span>'}</p>
+            ${t.answer_path?`<p class="muted" style="font-size:11px;margin:6px 0 0;direction:ltr;text-align:left">${esc(t.answer_path)}</p>`:''}
+          </div>
+        </div>
+        <div style="margin-top:12px;border-top:1px solid hsl(var(--border));padding-top:10px">
+          <div class="muted" style="font-size:12px;font-weight:600;margin-bottom:6px">דירוג התור:</div>
+          <div class="rate">${[1,2,3,4].map(k=>`<button data-k="${k}" class="${cur&&cur.score===k?'on':''}" onclick="saveRating('${esc(c.call_id)}',${t.seq},${k},this)">${L.rating[k]}</button>`).join('')}</div>
+          <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">
+            <input class="inp" style="flex:1;min-width:200px" placeholder="הערה לדירוג (אופציונלי)" value="${cur?esc(cur.note||''):''}" id="note-${t.seq}">
+            <button class="btn" onclick="saveRating('${esc(c.call_id)}',${t.seq},null,document.querySelector('[data-seq=\\'${t.seq}\\'] .rate .on'))">שמור דירוג</button>
+          </div>
+          <p class="muted" style="font-size:11px;margin:6px 0 0">${cur?'דירוג נוכחי: '+cur.score+' · '+dt(cur.rated_at)+' · הקודם נשמר בהיסטוריה':'טרם דורג'}</p>
+        </div>
+      </div>`}).join('')}
+    <h3 class="font-heading" style="font-size:17px;margin:20px 0 10px">קריאות API</h3>
+    <div class="cardx" style="overflow:hidden"><table>
+      <thead><tr><th>זמן</th><th>שלוחה</th><th class="hide-sm">סוג תשובה</th><th class="hide-sm">אודיו</th></tr></thead>
+      <tbody>${apis.length?apis.map(a=>`<tr><td>${dt(a.at)}</td><td>${esc(a.extension||'3')}</td><td class="hide-sm">${esc(a.answer_type||'—')}</td><td class="hide-sm muted" style="direction:ltr;text-align:left;font-size:11px">${esc(a.audio_path||'—')}</td></tr>`).join(''):'<tr><td colspan="4" class="muted">אין רשומות API לשיחה זו</td></tr>'}</tbody>
+    </table></div>
+    <h3 class="font-heading" style="font-size:17px;margin:20px 0 10px">תורות עם נתונים חסרים</h3>
+    <div class="cardx" style="padding:14px">
+      ${missing.length?`<ul style="margin:0;padding-inline-start:18px">${missing.map(t=>`<li style="font-size:13px;margin:4px 0">תור ${t.seq}: חסר ${[!t.question_path&&'נתיב הקלטה',!t.answer_path&&'נתיב אודיו תשובה'].filter(Boolean).join(', ')||'תמלול'}</li>`).join('')}</ul>`:'<p class="muted" style="margin:0;font-size:13px">לא נמצאו נתונים חסרים בשיחה זו</p>'}
+    </div>
+  `);
+}
+
+async function saveRating(callId, seq, k, btn){
+  const box = document.querySelector(`[data-seq="${seq}"]`);
+  const chosen = k || (box.querySelector('.rate .on')?.dataset.k);
+  if(!chosen){ alert('בחר דירוג'); return; }
+  box.querySelectorAll('.rate button').forEach(b=>b.classList.toggle('on', b.dataset.k===String(chosen)));
+  const note = document.getElementById('note-'+seq)?.value || '';
+  const r = await fetch('/api/ratings',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({call_id:callId,turn_seq:seq,score:+chosen,note})});
+  if(r.ok) { const p = box.querySelector('p.muted:last-of-type'); if(p) p.textContent='הדירוג נשמר כעת, הקודם נשמר בהיסטוריה'; }
+  else alert('שמירת הדירוג נכשלה');
+}
+
+async function renderIssues(){
+  const d = await API('/api/issues');
+  const items = d.issues||[];
+  document.getElementById('app').innerHTML = shell('issues', `
+    <div class="cardx" style="padding:16px;margin-bottom:14px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px">
+      <div><h2 class="font-heading" style="font-size:20px;margin:0">תקלות</h2>
+      <p class="muted" style="margin:4px 0 0;font-size:13px">קיבוץ שיחות בעלות גורם משותף, עם ראיות וסטטוס טיפול.</p></div>
+      <span class="pill pill-muted">${items.length} תקלות</span>
+    </div>
+    ${items.length?items.map(i=>`<div class="cardx" style="padding:14px;margin-bottom:10px">
+      <div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap">
+        <strong>${esc(i.title)}</strong>
+        <div style="display:flex;gap:6px"><span class="pill pill-muted">${L.issueStatus[i.status]||i.status}</span>
+        <span class="pill ${i.severity>=4?'pill-red':'pill-gold'}">חומרה ${i.severity||'—'}</span></div>
+      </div>
+      <p class="muted" style="font-size:13px;margin:6px 0 0">${esc(i.description||'')}</p>
+      <p class="muted" style="font-size:12px;margin:6px 0 0">${(i.call_ids||[]).length} שיחות מקושרות · נוצר ${dt(i.created_at)}</p>
+    </div>`).join(''):`<div class="cardx" style="padding:40px;text-align:center"><h3 class="font-heading" style="margin:0 0 6px">אין תקלות פתוחות</h3><p class="muted" style="margin:0">תקלות נוצרות מדירוג נמוך או מסימון ידני.</p></div>`}
+  `);
+}
+
+async function renderFixes(){
+  const d = await API('/api/fixes');
+  const items = d.fixes||[];
+  document.getElementById('app').innerHTML = shell('fixes', `
+    <div class="cardx" style="padding:16px;margin-bottom:14px"><h2 class="font-heading" style="font-size:20px;margin:0">תיקונים</h2>
+    <p class="muted" style="margin:4px 0 0;font-size:13px">כל תיקון מוצע מוצג לאישור לפני יישום. אין שינוי אוטומטי במערכת החיה.</p></div>
+    ${items.length?items.map(f=>`<div class="cardx" style="padding:14px;margin-bottom:10px">
+      <div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap"><strong>${esc(f.description||'תיקון')}</strong>
+      <span class="pill pill-muted">${L.fixStatus[f.status]||f.status}</span></div>
+      <p class="muted" style="font-size:13px;margin:6px 0 0">${esc(f.proposed_change||'')}</p></div>`).join(''):`<div class="cardx" style="padding:40px;text-align:center"><p class="muted" style="margin:0">אין תיקונים מתועדים עדיין.</p></div>`}
+  `);
+}
+
+async function renderSync(){
+  const d = await API('/api/sync-jobs');
+  const jobs = d.jobs||[];
+  document.getElementById('app').innerHTML = shell('sync', `
+    <div class="cardx" style="padding:16px;margin-bottom:14px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+      <div><h2 class="font-heading" style="font-size:20px;margin:0">סנכרון</h2>
+      <p class="muted" style="margin:4px 0 0;font-size:13px">מצב הריצות האחרונות מול ימות המשיח.</p></div>
+      <button class="btn btn-primary" onclick="runSync(this)">סנכרון ידני</button>
+    </div>
+    <div class="cardx" style="overflow:hidden"><table>
+      <thead><tr><th>התחלה</th><th>סיום</th><th>סטטוס</th><th class="hide-sm">חודשים</th><th>שיחות חדשות</th><th>תורות חדשות</th></tr></thead>
+      <tbody>${jobs.length?jobs.map(j=>`<tr><td>${dt(j.started_at)}</td><td>${dt(j.finished_at)}</td>
+        <td><span class="pill ${j.status==='ok'?'pill-green':j.status==='partial'?'pill-gold':'pill-red'}">${L.syncStatus[j.status]||j.status}</span></td>
+        <td class="hide-sm muted">${esc(j.months_scanned||'')}</td><td>${j.calls_new||0}</td><td>${j.turns_new||0}</td></tr>`).join(''):'<tr><td colspan="6" class="muted">עוד לא רצה סנכרון</td></tr>'}</tbody>
+    </table></div>`);
+}
+async function runSync(btn){
+  btn.disabled=true; btn.textContent='מסנכרן…';
+  const r = await fetch('/api/sync-now',{method:'POST',credentials:'same-origin'});
+  const d = await r.json().catch(()=>({}));
+  btn.disabled=false; btn.textContent='סנכרון ידני';
+  alert(d.ok?`הסתיים: ${d.calls_new||0} שיחות חדשות, ${d.turns_new||0} תורות חדשות${(d.errors&&d.errors.length)?' · שגיאות: '+d.errors.join(', '):''}`:'הסנכרון נכשל: '+(d.error||'שגיאה'));
+  renderSync();
+}
+
+function renderExport(){
+  document.getElementById('app').innerHTML = shell('export', `
+    <div class="cardx" style="padding:16px">
+      <h2 class="font-heading" style="font-size:20px;margin:0 0 6px">ייצוא וחבילת עבודה</h2>
+      <p class="muted" style="margin:0 0 14px;font-size:13px">גיבוי מלא של הנתונים בפורמט JSON, ומסמך סיכום להמשך עבודה בכל כלי אחר. מספרי טלפון מוסתרים בייצוא.</p>
+      <div style="display:flex;gap:10px;flex-wrap:wrap">
+        <a class="btn btn-primary" href="/api/export?format=json" download="voice-qa-backup.json">הורדת גיבוי JSON</a>
+        <a class="btn" href="/api/export?format=md" download="voice-qa-report.md">דוח עבודה (Markdown)</a>
+      </div>
+      <p class="muted" style="font-size:12px;margin:14px 0 0">הייצוא אינו כולל סיסמאות, טוקנים או מפתחות.</p>
+    </div>`);
+}
+
+boot();
+</script>
+</body></html>

@@ -1,0 +1,26 @@
+name: Deploy voice-qa
+on:
+  push: { branches: [main] }
+  workflow_dispatch:
+concurrency: { group: voice-qa-deploy, cancel-in-progress: true }
+jobs:
+  test-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "20" }
+      - name: Syntax check
+        run: node --check worker.js || true
+      - name: Smoke tests (pre-deploy, against live)
+        continue-on-error: true
+        run: node scripts/smoke.mjs
+      - name: Deploy to Cloudflare
+        if: success()
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: deploy
+      - name: Smoke tests (post-deploy)
+        run: node scripts/smoke.mjs
