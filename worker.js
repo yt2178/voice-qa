@@ -167,7 +167,7 @@ async function runSync(env, months) {
     } catch (e) { errors.push("month:" + ym + ":" + String(e.message || e).slice(0, 40)); }
   }
   const job = { started_at: started, finished_at: new Date().toISOString(), status: errors.length ? "partial" : "ok", months_scanned: months.join(","), calls_new: added, turns_new: turnsAdded, errors: errors.slice(0, 4).join(" | ") };
-  await saveJob(env, job);
+  if (added > 0 || turnsAdded > 0 || errors.length) await saveJob(env, job);
   return { ok: true, ...job };
 }
 async function saveJob(env, job) {
