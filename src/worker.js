@@ -120,6 +120,111 @@ function monthsToScan(full) {
 /* ---------- שכבת אחסון: D1 או KV ---------- */
 const hasDB = (env) => !!env.DB;
 
+/* ===== שכבת נתונים מהירה: אינדקס סיכום אחד + מטמון ===== */
+const SUM_KEY = "calls:summary";
+let MEM = { at: 0, data: null };
+
+async function loadSummary(env, force) {
+  const now = Date.now();
+  if (!force && MEM.data && now - MEM.at < 20000) return MEM.data;
+  let s = [];
+  try { s = JSON.parse((await env.QA_DATA.get(SUM_KEY)) || "[]"); } catch (_) { s = []; }
+  if (!Array.isArray(s)) s = [];
+  MEM = { at: now, data: s };
+  return s;
+}
+async function saveSummary(env, s) {
+  MEM = { at: Date.now(), data: s };
+  await env.QA_DATA.put(SUM_KEY, JSON.stringify(s));
+}
+
+const FLAGS = {
+  no_answer_audio: { label: "אין אודיו לתשובת העוזר", severity: "high", w: 3 },
+  no_question_audio: { label: "אין הקלטת שאלה", severity: "mid", w: 2 },
+  no_api_call: { label: "לא בוצעה קריאת API בתור", severity: "high", w: 3 },
+  slow_response: { label: "זמן תגובה חריג", severity: "mid", w: 2 },
+  api_error: { label: "שגיאת API בשיחה", severity: "high", w: 3 },
+  no_rating: { label: "טרם דורגה", severity: "low", w: 1 },
+  low_rating: { label: "דירוג נמוך", severity: "high", w: 3 },
+  empty_answer: { label: "תשובה קצרה באופן חריג", severity: "mid", w: 2 }
+};
+
+function summarize(it, prev) {
+  const c = it.call || {};
+  const turns = it.turns || [];
+  const apis = it.api_logs || [];
+  const hasQ = turns.some((t) => t.question_path);
+  const hasA = turns.some((t) => t.answer_path);
+  const resp = turns.map((t) => t.response_sec).filter((v) => v != null && v > 0);
+  const avgResp = resp.length ? Math.round(resp.reduce((a, b) => a + b, 0) / resp.length) : null;
+  const apiErr = turns.filter((t) => (t.api_calls || 0) === 0).length;
+  const flags = [];
+  if (!hasA) flags.push("no_answer_audio");
+  if (!hasQ) flags.push("no_question_audio");
+  if (turns.length > 0 && apiErr === turns.length) flags.push("no_api_call");
+  if (avgResp != null && avgResp > 12) flags.push("slow_response");
+  if ((prev && prev.api_error) || apis.some((a) => a.answer_type === "error")) flags.push("api_error");
+  const rating = prev && prev.avg_rating != null ? prev.avg_rating : null;
+  const rcount = prev && prev.rating_count ? prev.rating_count : 0;
+  if (rating == null) flags.push("no_rating");
+  else if (rating < 2.5) flags.push("low_rating");
+  const score = flags.reduce((s, f) => s + ((FLAGS[f] || {}).w || 1), 0);
+  return {
+    call_id: c.call_id, phone: c.phone, start_at: c.start_at, end_at: c.end_at,
+    duration_sec: c.duration_sec, turns_count: turns.length, api_calls_count: apis.length,
+    status: (prev && prev.status) || c.status || "new",
+    avg_rating: rating, rating_count: rcount, avg_response: avgResp,
+    has_q_audio: hasQ, has_a_audio: hasA,
+    q_count: turns.filter((t) => t.question_path).length,
+    a_count: turns.filter((t) => t.answer_path).length,
+    missing: turns.filter((t) => t.data_missing).length,
+    flags, suspicion: score
+  };
+}
+
+function buildAutoIssues(sum) {
+  const groups = {};
+  for (const c of sum) {
+    for (const f of c.flags || []) {
+      if (f === "no_rating") continue;
+      (groups[f] = groups[f] || []).push(c);
+    }
+  }
+  return Object.entries(groups).map(([sig, arr]) => ({
+    signature: sig,
+    title: (FLAGS[sig] || {}).label || sig,
+    severity: (FLAGS[sig] || {}).severity || "low",
+    count: arr.length,
+    calls: arr.slice(0, 5).map((c) => c.call_id),
+    last_at: arr.map((c) => c.start_at).sort().pop() || null,
+    updated_at: new Date().toISOString()
+  })).sort((a, b) => b.count - a.count);
+}
+
+async function rebuildSummary(env) {
+  let idx = [];
+  try { idx = JSON.parse((await env.QA_DATA.get(K.idx)) || "[]"); } catch (_) { idx = []; }
+  const prevList = await loadSummary(env, true);
+  const prevMap = new Map(prevList.map((p) => [p.call_id, p]));
+  const sum = [];
+  for (const id of idx) {
+    const raw = await env.QA_DATA.get(K.call(id));
+    if (!raw) continue;
+    let it; try { it = JSON.parse(raw); } catch (_) { continue; }
+    let live = [];
+    try { live = JSON.parse((await env.QA_DATA.get(K.ratings(id))) || "[]").filter((r) => !r.superseded); } catch (_) { live = []; }
+    const prev = prevMap.get(id) || {};
+    const merged = { ...prev };
+    if (live.length) { merged.avg_rating = live.reduce((a, r) => a + r.score, 0) / live.length; merged.rating_count = live.length; }
+    else { merged.avg_rating = null; merged.rating_count = 0; }
+    sum.push(summarize(it, merged));
+  }
+  sum.sort((a, b) => (a.start_at < b.start_at ? 1 : -1));
+  await saveSummary(env, sum);
+  await env.QA_DATA.put("issues:auto", JSON.stringify(buildAutoIssues(sum)));
+  return sum;
+}
+
 async function upsertCalls(env, items) {
   let added = 0, turnsAdded = 0;
   if (hasDB(env)) {
@@ -143,16 +248,29 @@ async function upsertCalls(env, items) {
     return { added, turnsAdded };
   }
   let idx = [];
-  try { idx = JSON.parse(await env.QA_DATA.get(K.idx) || "[]"); } catch (_) {}
+  try { idx = JSON.parse((await env.QA_DATA.get(K.idx)) || "[]"); } catch (_) { idx = []; }
   const known = new Set(idx);
+  const changed = [];
   for (const it of items) {
     const id = it.call.call_id;
-    if (known.has(id)) continue;
+    const raw = known.has(id) ? await env.QA_DATA.get(K.call(id)) : null;
+    const prevTurns = raw ? (JSON.parse(raw).turns || []).length : -1;
+    if (known.has(id) && prevTurns === (it.turns || []).length) continue;
     await env.QA_DATA.put(K.call(id), JSON.stringify(it));
-    known.add(id); idx.push(id); added++; turnsAdded += it.turns.length;
+    if (!known.has(id)) { known.add(id); idx.push(id); added++; }
+    turnsAdded += it.turns.length;
+    changed.push(it);
   }
-  idx.sort((a, b) => a < b ? 1 : -1);
-  await env.QA_DATA.put(K.idx, JSON.stringify(idx));
+  if (changed.length) {
+    idx.sort((a, b) => (a < b ? 1 : -1));
+    await env.QA_DATA.put(K.idx, JSON.stringify(idx));
+    const sum = await loadSummary(env, true);
+    const map = new Map(sum.map((s) => [s.call_id, s]));
+    for (const it of changed) map.set(it.call.call_id, summarize(it, map.get(it.call.call_id)));
+    const out = [...map.values()].sort((a, b) => (a.start_at < b.start_at ? 1 : -1));
+    await saveSummary(env, out);
+    await env.QA_DATA.put("issues:auto", JSON.stringify(buildAutoIssues(out)));
+  }
   return { added, turnsAdded };
 }
 
@@ -171,15 +289,17 @@ async function runSync(env, months) {
   return { ok: true, ...job };
 }
 async function saveJob(env, job) {
-  if (hasDB(env)) { await env.DB.prepare(`INSERT INTO sync_jobs (started_at,finished_at,status,months_scanned,calls_new,turns_new,errors) VALUES (?,?,?,?,?,?,?)`)
-    .bind(job.started_at, job.finished_at, job.status, job.months_scanned, job.calls_new, job.turns_new, job.errors || "").run(); return; }
+  if (hasDB(env)) {
+    await env.DB.prepare(`INSERT INTO sync_jobs (started_at,finished_at,status,months_scanned,calls_new,turns_new,errors) VALUES (?,?,?,?,?,?,?)`)
+      .bind(job.started_at, job.finished_at, job.status, job.months_scanned, job.calls_new, job.turns_new, job.errors || "").run(); return;
+  }
   let jobs = [];
-  try { jobs = JSON.parse(await env.QA_DATA.get(K.jobs) || "[]"); } catch (_) {}
+  try { jobs = JSON.parse((await env.QA_DATA.get(K.jobs)) || "[]"); } catch (_) { jobs = []; }
   jobs.unshift(job);
   await env.QA_DATA.put(K.jobs, JSON.stringify(jobs.slice(0, 20)));
 }
 
-/* ---------- שאילתות ---------- */
+/* ---------- שאילתות מהירות ---------- */
 async function listCalls(env, f) {
   if (hasDB(env)) {
     const w = [], a = [];
@@ -193,26 +313,21 @@ async function listCalls(env, f) {
       FROM calls c ${w.length ? "WHERE " + w.join(" AND ") : ""} ORDER BY start_at DESC LIMIT 400`).bind(...a).all();
     let out = rows.results || [];
     if (f.rating) out = out.filter((c) => f.rating === "none" ? c.avg_rating == null : f.rating === "high" ? c.avg_rating >= 3.5 : f.rating === "mid" ? (c.avg_rating >= 2.5 && c.avg_rating < 3.5) : (c.avg_rating != null && c.avg_rating < 2.5));
-    return out;
+    return { calls: out, total: out.length };
   }
-  let idx = []; try { idx = JSON.parse(await env.QA_DATA.get(K.idx) || "[]"); } catch (_) {}
-  const out = [];
-  for (const id of idx) {
-    if (f.search && !id.includes(f.search)) continue;
-    const raw = await env.QA_DATA.get(K.call(id)); if (!raw) continue;
-    const c = JSON.parse(raw);
-    if (f.from && (c.call.start_at || "") < f.from) continue;
-    if (f.to && (c.call.start_at || "") > f.to + "T23:59:59") continue;
-    if (f.missing === "1" && !c.turns.some((t) => t.data_missing)) continue;
-    const rt = JSON.parse(await env.QA_DATA.get(K.ratings(id)) || "[]").filter((r) => !r.superseded);
-    c.call.avg_rating = rt.length ? rt.reduce((s, r) => s + r.score, 0) / rt.length : null;
-    const resp = c.turns.map((t) => t.response_sec).filter((v) => v != null);
-    c.call.avg_response = resp.length ? resp.reduce((a, b) => a + b, 0) / resp.length : null;
-    c.call.data_missing = c.turns.some((t) => t.data_missing) ? 1 : 0;
-    if (f.rating) { const v = c.call.avg_rating; if (f.rating === "none" ? v != null : f.rating === "high" ? !(v >= 3.5) : f.rating === "mid" ? !(v >= 2.5 && v < 3.5) : !(v != null && v < 2.5)) continue; }
-    out.push(c.call);
-  }
-  return out;
+  let sum = await loadSummary(env);
+  if (!sum.length) sum = await rebuildSummary(env);
+  let out = sum;
+  if (f.search) { const q = f.search.toLowerCase(); out = out.filter((c) => (c.call_id || "").toLowerCase().includes(q) || (c.phone || "").includes(q)); }
+  if (f.from) out = out.filter((c) => (c.start_at || "") >= f.from);
+  if (f.to) out = out.filter((c) => (c.start_at || "") <= f.to + "T23:59:59");
+  if (f.missing === "1") out = out.filter((c) => c.missing > 0);
+  if (f.suspicious === "1") out = out.filter((c) => c.suspicion >= 3);
+  if (f.rating) out = out.filter((c) => { const v = c.avg_rating; return f.rating === "none" ? v == null : f.rating === "high" ? v >= 3.5 : f.rating === "mid" ? (v >= 2.5 && v < 3.5) : (v != null && v < 2.5); });
+  const total = out.length;
+  const off = Math.max(0, parseInt(f.offset || "0", 10) || 0);
+  const lim = Math.min(200, Math.max(1, parseInt(f.limit || "25", 10) || 25));
+  return { calls: out.slice(off, off + lim), total, offset: off, limit: lim };
 }
 
 async function getCall(env, id) {
@@ -229,24 +344,41 @@ async function getCall(env, id) {
   const raw = await env.QA_DATA.get(K.call(id));
   if (!raw) return null;
   const d = JSON.parse(raw);
-  d.ratings = JSON.parse(await env.QA_DATA.get(K.ratings(id)) || "[]");
+  d.ratings = JSON.parse((await env.QA_DATA.get(K.ratings(id))) || "[]");
+  const sum = await loadSummary(env);
+  const s = sum.find((x) => x.call_id === id);
+  if (s) { d.call.avg_rating = s.avg_rating; d.call.avg_response = s.avg_response; d.call.suspicion = s.suspicion; d.call.flags = s.flags; }
   return d;
 }
 
 async function saveRating(env, b) {
   const at = new Date().toISOString();
+  const score = Number(b.score);
   if (hasDB(env)) {
     await env.DB.prepare("UPDATE ratings SET superseded=1 WHERE call_id=? AND turn_seq=? AND superseded=0").bind(b.call_id, b.turn_seq).run();
-    await env.DB.prepare("INSERT INTO ratings (call_id,turn_seq,score,note,rated_at,superseded) VALUES (?,?,?,?,?,0)").bind(b.call_id, b.turn_seq, b.score, b.note || "", at).run();
+    await env.DB.prepare("INSERT INTO ratings (call_id,turn_seq,score,note,rated_at,superseded) VALUES (?,?,?,?,?,0)").bind(b.call_id, b.turn_seq, score, b.note || "", at).run();
     const avg = await env.DB.prepare("SELECT AVG(score) a FROM ratings WHERE call_id=? AND superseded=0").bind(b.call_id).first();
     await env.DB.prepare("UPDATE calls SET overall_rating=? WHERE call_id=?").bind(avg?.a ?? null, b.call_id).run();
     return true;
   }
   let rt = [];
-  try { rt = JSON.parse(await env.QA_DATA.get(K.ratings(b.call_id)) || "[]"); } catch (_) {}
+  try { rt = JSON.parse((await env.QA_DATA.get(K.ratings(b.call_id))) || "[]"); } catch (_) { rt = []; }
   rt.forEach((r) => { if (r.turn_seq === b.turn_seq && !r.superseded) r.superseded = 1; });
-  rt.push({ turn_seq: b.turn_seq, score: b.score, note: b.note || "", rated_at: at, superseded: 0 });
+  rt.push({ turn_seq: Number(b.turn_seq), score, note: b.note || "", rated_at: at, superseded: 0 });
   await env.QA_DATA.put(K.ratings(b.call_id), JSON.stringify(rt));
+  const live = rt.filter((r) => !r.superseded);
+  const sum = await loadSummary(env, true);
+  const i = sum.findIndex((x) => x.call_id === b.call_id);
+  if (i >= 0) {
+    sum[i].avg_rating = live.length ? live.reduce((s, r) => s + r.score, 0) / live.length : null;
+    sum[i].rating_count = live.length;
+    sum[i].flags = (sum[i].flags || []).filter((f) => f !== "no_rating" && f !== "low_rating");
+    if (sum[i].avg_rating == null) sum[i].flags.push("no_rating");
+    else if (sum[i].avg_rating < 2.5) sum[i].flags.push("low_rating");
+    sum[i].suspicion = sum[i].flags.reduce((s, f) => s + ((FLAGS[f] || {}).w || 1), 0);
+    await saveSummary(env, sum);
+    await env.QA_DATA.put("issues:auto", JSON.stringify(buildAutoIssues(sum)));
+  }
   return true;
 }
 
@@ -263,19 +395,21 @@ async function getStats(env) {
     const conf = await env.DB.prepare("SELECT confidence, COUNT(*) n FROM turns GROUP BY confidence").all();
     return { calls: calls.n || 0, turns: turns.n || 0, recordings: recs.n || 0, missing: missing.n || 0, ratings: ratings.n || 0, issues: issues.n || 0, by_day: byDay.results || [], confidence: conf.results || [] };
   }
-  let idx = []; try { idx = JSON.parse(await env.QA_DATA.get(K.idx) || "[]"); } catch (_) {}
-  let turns = 0, recs = 0, missing = 0, rated = 0, conf = { certain: 0, probable: 0, uncertain: 0 }; const byDay = {};
-  for (const id of idx) {
-    const raw = await env.QA_DATA.get(K.call(id)); if (!raw) continue;
-    const c = JSON.parse(raw);
-    turns += c.turns.length; recs += c.turns.filter((t) => t.question_path).length; missing += c.turns.filter((t) => t.data_missing).length;
-    c.turns.forEach((t) => { conf[t.confidence] = (conf[t.confidence] || 0) + 1; });
-    const day = (c.call.start_at || "").slice(0, 10); if (day) byDay[day] = (byDay[day] || 0) + 1;
-    rated += JSON.parse(await env.QA_DATA.get(K.ratings(id)) || "[]").filter((r) => !r.superseded).length;
-  }
-  return { calls: idx.length, turns, recordings: recs, missing, ratings: rated, issues: 0,
-    by_day: Object.entries(byDay).sort((a, b) => a[0] < b[0] ? 1 : -1).slice(0, 21).map(([d, n]) => ({ d, n })),
-    confidence: Object.entries(conf).map(([k, v]) => ({ confidence: k, n: v })) };
+  let sum = await loadSummary(env);
+  if (!sum.length) sum = await rebuildSummary(env);
+  const turns = sum.reduce((s, c) => s + (c.turns_count || 0), 0);
+  const recs = sum.reduce((a, c) => a + (c.q_count || 0), 0);
+  const missing = sum.reduce((s, c) => s + (c.missing || 0), 0);
+  const rated = sum.filter((c) => c.avg_rating != null).length;
+  const suspicious = sum.filter((c) => (c.suspicion || 0) >= 3).length;
+  const lowRated = sum.filter((c) => c.avg_rating != null && c.avg_rating < 2.5).length;
+  const byDay = {};
+  for (const c of sum) { const d = (c.start_at || "").slice(0, 10); if (d) byDay[d] = (byDay[d] || 0) + 1; }
+  const by_day = Object.entries(byDay).sort((a, b) => (a[0] < b[0] ? 1 : -1)).slice(0, 21).map(([d, n]) => ({ d, n }));
+  const avgResp = (() => { const v = sum.map((c) => c.avg_response).filter((x) => x != null); return v.length ? Math.round(v.reduce((a, b) => a + b, 0) / v.length) : null; })();
+  let issues = 0;
+  try { issues = JSON.parse((await env.QA_DATA.get("issues:auto")) || "[]").length; } catch (_) { issues = 0; }
+  return { calls: sum.length, turns, recordings: recs, missing, ratings: rated, issues, suspicious, low_rated: lowRated, avg_response: avgResp, by_day, confidence: [] };
 }
 
 async function listIssues(env) {
@@ -323,6 +457,102 @@ async function noteFail(env, ip) {
   await env.QA_DATA.put(key, String(n), { expirationTtl: 900 });
 }
 
+
+/* ---------- תקלות, תיקונים, בדיקות, גרסאות ---------- */
+async function kvList(env, key) {
+  try { const v = JSON.parse((await env.QA_DATA.get(key)) || "[]"); return Array.isArray(v) ? v : []; } catch (_) { return []; }
+}
+async function kvSave(env, key, arr) { await env.QA_DATA.put(key, JSON.stringify(arr.slice(0, 500))); }
+
+async function createIssue(env, b) {
+  const list = await kvList(env, K.issues);
+  const issue = {
+    id: "iss_" + Date.now().toString(36),
+    title: String(b.title || "").slice(0, 120),
+    type: b.type || "quality", severity: Number(b.severity || 2),
+    status: "new", description: String(b.description || "").slice(0, 1000),
+    root_cause: "", confidence: null,
+    signature: b.signature || "",
+    call_ids: Array.isArray(b.call_ids) ? b.call_ids.slice(0, 50) : [],
+    created_at: new Date().toISOString(), updated_at: new Date().toISOString()
+  };
+  list.unshift(issue); await kvSave(env, K.issues, list); return issue;
+}
+async function updateIssue(env, id, b) {
+  const list = await kvList(env, K.issues);
+  const i = list.findIndex((x) => x.id === id);
+  if (i < 0) return null;
+  const allowed = ["status", "root_cause", "confidence", "severity", "title", "description", "type"];
+  for (const k of allowed) if (b[k] !== undefined) list[i][k] = b[k];
+  list[i].updated_at = new Date().toISOString();
+  await kvSave(env, K.issues, list);
+  return list[i];
+}
+async function createFix(env, b) {
+  const list = await kvList(env, K.fixes);
+  const fix = {
+    id: "fix_" + Date.now().toString(36),
+    issue_id: b.issue_id || null,
+    description: String(b.description || "").slice(0, 500),
+    root_cause: String(b.root_cause || "").slice(0, 1000),
+    components: String(b.components || "").slice(0, 300),
+    proposed_change: String(b.proposed_change || "").slice(0, 2000),
+    risk: String(b.risk || "").slice(0, 500),
+    status: "proposed",
+    previous_version: b.previous_version || "", new_version: "",
+    test_results: "", rolled_back: 0,
+    history: [{ at: new Date().toISOString(), status: "proposed", note: "הוצע תיקון" }],
+    created_at: new Date().toISOString(), updated_at: new Date().toISOString()
+  };
+  list.unshift(fix); await kvSave(env, K.fixes, list); return fix;
+}
+async function updateFix(env, id, b) {
+  const list = await kvList(env, K.fixes);
+  const i = list.findIndex((x) => x.id === id);
+  if (i < 0) return null;
+  const f = list[i];
+  if (b.status && b.status !== f.status) {
+    f.history = f.history || [];
+    f.history.push({ at: new Date().toISOString(), status: b.status, note: b.note || "" });
+    f.status = b.status;
+    if (b.status === "rolled_back") f.rolled_back = 1;
+  }
+  for (const k of ["description", "root_cause", "components", "proposed_change", "risk", "test_results", "new_version", "previous_version"]) {
+    if (b[k] !== undefined) f[k] = b[k];
+  }
+  f.updated_at = new Date().toISOString();
+  await kvSave(env, K.fixes, list);
+  return f;
+}
+async function createTestRun(env, b) {
+  const list = await kvList(env, "testruns:list");
+  const run = {
+    id: "tr_" + Date.now().toString(36),
+    fix_id: b.fix_id || null, cases: String(b.cases || "").slice(0, 1000),
+    passed: Number(b.passed || 0), failed: Number(b.failed || 0),
+    regression_ok: b.regression_ok ? 1 : 0, notes: String(b.notes || "").slice(0, 1000),
+    at: new Date().toISOString()
+  };
+  list.unshift(run); await kvSave(env, "testruns:list", list); return run;
+}
+async function issueDetail(env, id) {
+  const auto = JSON.parse((await env.QA_DATA.get("issues:auto")) || "[]");
+  const manual = await kvList(env, K.issues);
+  const fixes = await kvList(env, K.fixes);
+  const runs = await kvList(env, "testruns:list");
+  const autoIssue = auto.find((a) => a.signature === id || ("auto_" + a.signature) === id);
+  const manualIssue = manual.find((m) => m.id === id);
+  const issue = autoIssue ? { ...autoIssue, id: "auto_" + autoIssue.signature, manual: false } : manualIssue;
+  if (!issue) return null;
+  const sum = await loadSummary(env);
+  let calls = [];
+  if (autoIssue) calls = sum.filter((c) => (c.flags || []).includes(autoIssue.signature)).slice(0, 40);
+  else if (manualIssue && manualIssue.call_ids.length) calls = sum.filter((c) => manualIssue.call_ids.includes(c.call_id));
+  const relatedFixes = fixes.filter((f) => f.issue_id === issue.id);
+  const relatedRuns = runs.filter((r) => relatedFixes.some((f) => f.id === r.fix_id));
+  return { issue, calls, fixes: relatedFixes, testruns: relatedRuns, total_calls: autoIssue ? autoIssue.count : calls.length };
+}
+
 /* ---------- API ---------- */
 const J = (o, s = 200) => new Response(JSON.stringify(o), { status: s, headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" } });
 
@@ -354,10 +584,17 @@ async function handleApi(req, env, url) {
   if (!(await authed(req, env))) return J({ error: "unauthorized" }, 401);
 
   if (p === "/api/stats") return J(await getStats(env));
+  if (p === "/api/rebuild") { const r = await rebuildSummary(env); return J({ ok: true, calls: r.length }); }
   if (p === "/api/calls") {
-    const f = { search: url.searchParams.get("search") || "", from: url.searchParams.get("from") || "", to: url.searchParams.get("to") || "", rating: url.searchParams.get("rating") || "", missing: url.searchParams.get("missing") || "" };
-    const calls = await listCalls(env, f);
-    return J({ calls: calls.map((c) => ({ ...c, phone: maskPhone(c.phone) })) });
+    const f = {
+      search: url.searchParams.get("search") || "", from: url.searchParams.get("from") || "",
+      to: url.searchParams.get("to") || "", rating: url.searchParams.get("rating") || "",
+      missing: url.searchParams.get("missing") || "", suspicious: url.searchParams.get("suspicious") || "",
+      offset: url.searchParams.get("offset") || "0", limit: url.searchParams.get("limit") || "25"
+    };
+    const r = await listCalls(env, f);
+    const arr = Array.isArray(r) ? r : r.calls;
+    return J({ calls: arr.map((c) => ({ ...c, phone: maskPhone(c.phone) })), total: (r.total != null ? r.total : arr.length), offset: Number(f.offset), limit: Number(f.limit) });
   }
   if (p.startsWith("/api/calls/")) {
     const id = decodeURIComponent(p.slice("/api/calls/".length));
@@ -412,8 +649,43 @@ async function handleApi(req, env, url) {
   }
   if (p === "/api/sync-jobs") return J({ jobs: await listJobs(env) });
   if (p === "/api/sync-now" && req.method === "POST") return J(await runSync(env, monthsToScan(false)));
-  if (p === "/api/issues") return J({ issues: await listIssues(env) });
-  if (p === "/api/fixes") return J({ fixes: await listFixes(env) });
+  if (p === "/api/issues" && req.method === "GET") {
+    let auto = []; try { auto = JSON.parse((await env.QA_DATA.get("issues:auto")) || "[]"); } catch (_) {}
+    return J({ auto, manual: await listIssues(env) });
+  }
+  if (p === "/api/fixes" && req.method === "GET") return J({ fixes: await listFixes(env) });
+  if (p === "/api/issues" && req.method === "POST") {
+    const b = await req.json().catch(() => ({}));
+    if (!b.title) return J({ error: "missing_title" }, 400);
+    return J({ ok: true, issue: await createIssue(env, b) });
+  }
+  if (p.startsWith("/api/issues/") && req.method === "PATCH") {
+    const id = decodeURIComponent(p.slice("/api/issues/".length));
+    const b = await req.json().catch(() => ({}));
+    const r = await updateIssue(env, id, b);
+    return r ? J({ ok: true, issue: r }) : J({ error: "not_found" }, 404);
+  }
+  if (p.startsWith("/api/issues/") && req.method === "GET") {
+    const id = decodeURIComponent(p.slice("/api/issues/".length));
+    const d = await issueDetail(env, id);
+    if (!d) return J({ error: "not_found" }, 404);
+    return J({ ...d, calls: d.calls.map((c) => ({ ...c, phone: maskPhone(c.phone) })) });
+  }
+  if (p === "/api/fixes" && req.method === "POST") {
+    const b = await req.json().catch(() => ({}));
+    return J({ ok: true, fix: await createFix(env, b) });
+  }
+  if (p.startsWith("/api/fixes/") && req.method === "PATCH") {
+    const id = decodeURIComponent(p.slice("/api/fixes/".length));
+    const b = await req.json().catch(() => ({}));
+    const r = await updateFix(env, id, b);
+    return r ? J({ ok: true, fix: r }) : J({ error: "not_found" }, 404);
+  }
+  if (p === "/api/testruns" && req.method === "POST") {
+    const b = await req.json().catch(() => ({}));
+    return J({ ok: true, run: await createTestRun(env, b) });
+  }
+  if (p === "/api/testruns") return J({ runs: await kvList(env, "testruns:list") });
   if (p === "/api/export") return await exportData(env, url.searchParams.get("format") || "json");
   return J({ error: "not_found" }, 404);
 }
