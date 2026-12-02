@@ -222,6 +222,10 @@ async function buildMonth(env, ym, errors) {
     const apis = (apiByCall[cid] || []).sort((a, b) => a.at < b.at ? -1 : 1);
     const pool = (recByPhone[c.phone] || []).slice();
     const used = new Set();
+    // שיוך תשובות לפי זמן סיום ההקלטה: תשובה עונה לשאלה רק אם נוצרה אחרי שההקלטה הסתיימה
+    const usedApi = new Set();
+    const greetFile = (await env.QA_DATA.get("greet:file").catch(() => null)) || "";
+    const sysEvents = [];
     const turns = c.entries.map((e, i) => {
       let q = null, best = null;
       const lo = new Date(e.enter).getTime() - 5000, hi = new Date(e.exit || e.enter).getTime() + 120000;
@@ -231,23 +235,36 @@ async function buildMonth(env, ym, errors) {
         if (t >= lo && t <= hi && (!best || e.enter > best)) { best = e.enter; q = r; }
       }
       if (q) used.add(q.num);
-      const hiA = new Date(new Date(e.exit || e.enter).getTime() + 10000).toISOString();
-      const inTurn = apis.filter((a) => a.at >= e.enter && a.at <= hiA);
-      const ans = inTurn[0] || null;
+      const exitMs = new Date(e.exit || e.enter).getTime();
+      const cand = apis.filter((a) => !usedApi.has(a) && new Date(a.at).getTime() >= exitMs - 1000 && new Date(a.at).getTime() <= exitMs + 180000);
+      const ans = cand[0] || null;
+      if (ans) usedApi.add(ans);
       const am = ans && /id_list_message\^f-([^&*]+)/.exec(ans.ans);
       const tail = q ? Math.round((new Date(q.at) - new Date(e.exit || e.enter)) / 1000) : null;
       return {
         seq: i + 1, enter_at: e.enter, exit_at: e.exit || null, duration_sec: e.sec,
         question_path: q ? `3/r/${String(q.num).padStart(3, "0")}.wav` : null,
         question_sec: q ? q.sec : null, answer_path: am ? am[1] : null,
-        response_sec: ans ? secs(e.enter, ans.at) : null, api_calls: inTurn.length,
+        answer_at: ans ? ans.at : null,
+        response_sec: ans ? Math.round((new Date(ans.at).getTime() - exitMs) / 1000) : null,
+        api_calls: cand.length,
         confidence: !q ? "uncertain" : (tail !== null && tail <= 10 ? "certain" : tail <= 120 ? "probable" : "uncertain"),
         data_missing: (q && am) ? 0 : 1,
       };
     });
+    // תשובות שלא שויכו לאף שאלה — הודעות מערכת (פתיח/ביקשו שוב וכו')
+    const firstExit = c.entries.length ? new Date(c.entries[0].exit || c.entries[0].enter).getTime() : 0;
+    for (const a of apis) {
+      if (usedApi.has(a)) continue;
+      const am = /id_list_message\^f-([^&*]+)/.exec(a.ans);
+      const file = am ? am[1] : null;
+      const kind = (!firstExit || new Date(a.at).getTime() < firstExit) ? "greeting" : (file && file === greetFile ? "greeting" : "system");
+      sysEvents.push({ kind, at: a.at, audio_path: file, text: a.ans.slice(0, 120) });
+    }
     out.push({
       call: { call_id: cid, phone: c.phone, start_at: c.start, end_at: last.exit || null, duration_sec: last.exit ? secs(c.start, last.exit) : 0, turns_count: turns.length, api_calls_count: apis.length, status: "new", source: "yemot" },
       turns,
+      system: sysEvents,
       api_logs: apis.map((a) => { const am = /id_list_message\^f-([^&*]+)/.exec(a.ans); return { at: a.at, extension: a.ext, answer_type: a.ans.includes("id_list_message") ? "audio" : a.ans.includes("hangup") ? "hangup" : "other", audio_path: am ? am[1] : null }; }),
     });
   }
