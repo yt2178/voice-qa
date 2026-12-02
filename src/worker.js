@@ -94,26 +94,24 @@ async function captureTurns(env, items, budget, force) {
       const qPath = t.question_path ? norm(t.question_path) : null;
       const aPath = t.answer_path ? norm(t.answer_path) : null;
 
-      if (qPath && (force || !(await env.QA_DATA.get(AUDOK(cid, t.seq, "q"))))) {
+      if (qPath && (force || (!(await env.QA_DATA.get(AUD(cid, t.seq, "q"))) && !(await env.QA_DATA.get(AUDOK(cid, t.seq, "q")))))) {
         const b = await ymBin(env, qPath);
         if (b) {
           await env.QA_DATA.put(AUD(cid, t.seq, "q"), b);
-          await env.QA_DATA.put(AUDOK(cid, t.seq, "q"), "1");
           saved++; left--;
           const tx = await transcribeBuf(env, b);
           if (tx) { await env.QA_DATA.put(TRK(cid, t.seq, "q"), tx); transcribed++; }
-        } else { await env.QA_DATA.put(AUDOK(cid, t.seq, "q"), "0"); failed++; left--; }
+        } else { await env.QA_DATA.put(AUDOK(cid, t.seq, "q"), "0", { expirationTtl: 3600 }); failed++; left--; }
       }
 
-      if (aPath && (force || !(await env.QA_DATA.get(AUDOK(cid, t.seq, "a"))))) {
+      if (aPath && (force || (!(await env.QA_DATA.get(AUD(cid, t.seq, "a"))) && !(await env.QA_DATA.get(AUDOK(cid, t.seq, "a")))))) {
         const b = await ymBin(env, aPath);
         if (b) {
           await env.QA_DATA.put(AUD(cid, t.seq, "a"), b);
-          await env.QA_DATA.put(AUDOK(cid, t.seq, "a"), "1");
           saved++; left--;
           const tx = await transcribeBuf(env, b);
           if (tx) { await env.QA_DATA.put(TRK(cid, t.seq, "a"), tx); transcribed++; }
-        } else { await env.QA_DATA.put(AUDOK(cid, t.seq, "a"), "0"); failed++; left--; }
+        } else { await env.QA_DATA.put(AUDOK(cid, t.seq, "a"), "0", { expirationTtl: 3600 }); failed++; left--; }
       }
     }
   }
