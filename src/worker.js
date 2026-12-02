@@ -1,5 +1,148 @@
 /* voice-qa — מערכת בקרת איכות לעוזר הקולי. Worker + D1 (או KV כגיבוי). */
 const YM = "https://www.call2all.co.il/ym/api";
+
+/* לכידת אודיו ותמלולים — מודול נפרד שמצורף ל-worker בזמן build */
+const AUD = (cid, seq, kind) => `audio:${cid}:${seq}:${kind}`;
+const AUDOK = (cid, seq, kind) => `audio:${cid}:${seq}:${kind}:ok`;
+const TRK = (cid, seq, kind) => `tr:${cid}:${seq}:${kind}`;
+const START_KEY = "collection:start";
+
+async function getStart(env) {
+  return (await env.QA_DATA.get(START_KEY)) || "";
+}
+
+async function ymBin(env, path) {
+  const t = await ymToken(env);
+  const r = await fetch(`${YM}/DownloadFile?token=${encodeURIComponent(t)}&path=${encodeURIComponent(path)}`, {
+    headers: { "User-Agent": "Mozilla/5.0 (compatible; voice-qa/1.0)" },
+  });
+  if (!r.ok) return null;
+  const ct = r.headers.get("content-type") || "";
+  if (ct.includes("json")) return null;
+  const b = await r.arrayBuffer();
+  if (!b || b.byteLength < 1000) return null;
+  const s = new Uint8Array(b.slice(0, 4));
+  if (!(s[0] === 82 && s[1] === 73 && s[2] === 70 && s[3] === 70)) return null;
+  return b;
+}
+
+function b64(buf) {
+  const u = new Uint8Array(buf);
+  let out = "";
+  const CH = 8192;
+  for (let i = 0; i < u.length; i += CH) out += String.fromCharCode.apply(null, u.subarray(i, i + CH));
+  return btoa(out);
+}
+
+async function transcribeBuf(env, buf) {
+  if (!env.AI) return null;
+  try {
+    const res = await env.AI.run("@cf/openai/whisper-large-v3-turbo", { audio: b64(buf) });
+    const t = (res && (res.text || res.transcription)) || "";
+    return t ? String(t).trim() : null;
+  } catch (e) {
+    try {
+      const res2 = await env.AI.run("@cf/openai/whisper-large-v3-turbo", { audio: [...new Uint8Array(buf)] });
+      const t2 = (res2 && (res2.text || res2.transcription)) || "";
+      return t2 ? String(t2).trim() : null;
+    } catch (e2) {
+      return null;
+    }
+  }
+}
+
+/* מאתר קובץ תשובה ב-9/r לפי חותמת הזמן המוטבעת בשם (epoch ms) */
+function answerCandidates(files, fromMs, toMs) {
+  const out = [];
+  for (const f of files) {
+    const n = String(f.name || "");
+    if (!n.endsWith(".wav")) continue;
+    const m = /^(\d{13})_/.exec(n);
+    if (!m) continue;
+    const ts = Number(m[1]);
+    if (ts >= fromMs && ts <= toMs) out.push({ name: n, ts, size: f.size });
+  }
+  return out.sort((a, b) => a.ts - b.ts);
+}
+
+async function dirCache(env, path, ttlSec) {
+  const k = "dircache:" + path;
+  try {
+    const c = JSON.parse((await env.QA_DATA.get(k)) || "null");
+    if (c && Date.now() - c.at < ttlSec * 1000) return c.files;
+  } catch (e) {}
+  const t = await ymToken(env);
+  const r = await fetch(`${YM}/GetIVR2Dir?token=${encodeURIComponent(t)}&path=${encodeURIComponent(path)}`, {
+    headers: { "User-Agent": "Mozilla/5.0 (compatible; voice-qa/1.0)" },
+  });
+  const d = await r.json().catch(() => ({}));
+  const files = Array.isArray(d.files) ? d.files : [];
+  await env.QA_DATA.put(k, JSON.stringify({ at: Date.now(), files }), { expirationTtl: 600 });
+  return files;
+}
+
+/* לכידת אודיו לכל תור חדש + תמלול. מחזיר סיכום */
+async function captureTurns(env, items, budget) {
+  let saved = 0, failed = 0, transcribed = 0, left = budget || 12;
+  if (!items.length) return { saved, failed, transcribed };
+  const ansFiles = await dirCache(env, "ivr2:9/r", 300).catch(() => []);
+  for (const it of items) {
+    const cid = it.call.call_id;
+    for (const t of it.turns) {
+      if (left <= 0) return { saved, failed, transcribed };
+      const qPath = t.question_path ? "ivr2:" + t.question_path : null;
+      const aPath = t.answer_path ? "ivr2:" + t.answer_path : null;
+
+      if (qPath && !(await env.QA_DATA.get(AUDOK(cid, t.seq, "q")))) {
+        const b = await ymBin(env, qPath);
+        if (b) {
+          await env.QA_DATA.put(AUD(cid, t.seq, "q"), b);
+          await env.QA_DATA.put(AUDOK(cid, t.seq, "q"), "1");
+          saved++; left--;
+          const tx = await transcribeBuf(env, b);
+          if (tx) { await env.QA_DATA.put(TRK(cid, t.seq, "q"), tx); transcribed++; }
+        } else { await env.QA_DATA.put(AUDOK(cid, t.seq, "q"), "0"); failed++; left--; }
+      }
+
+      if (aPath && !(await env.QA_DATA.get(AUDOK(cid, t.seq, "a")))) {
+        const b = await ymBin(env, aPath);
+        if (b) {
+          await env.QA_DATA.put(AUD(cid, t.seq, "a"), b);
+          await env.QA_DATA.put(AUDOK(cid, t.seq, "a"), "1");
+          saved++; left--;
+          const tx = await transcribeBuf(env, b);
+          if (tx) { await env.QA_DATA.put(TRK(cid, t.seq, "a"), tx); transcribed++; }
+        } else { await env.QA_DATA.put(AUDOK(cid, t.seq, "a"), "0"); failed++; left--; }
+      }
+    }
+  }
+  return { saved, failed, transcribed };
+}
+
+/* משלים נתיב תשובה חסר לפי חותמות זמן (fallback כשה-LogApi לא מכיל את הקריאה) */
+async function fillAnswerPaths(env, items) {
+  const missing = items.filter((it) => it.turns.some((t) => !t.answer_path));
+  if (!missing.length) return 0;
+  const files = await dirCache(env, "ivr2:9/r", 300).catch(() => []);
+  let filled = 0;
+  for (const it of missing) {
+    for (const t of it.turns) {
+      if (t.answer_path) continue;
+      const from = new Date(t.enter_at).getTime() - 3000;
+      const to = new Date(t.exit_at || t.enter_at).getTime() + 90000;
+      const cand = answerCandidates(files, from, to);
+      if (cand.length) { t.answer_path = "9/r/" + cand[0].name; filled++; }
+    }
+  }
+  return filled;
+}
+
+async function turnState(env, cid, seq) {
+  const q = await env.QA_DATA.get(AUDOK(cid, seq, "q"));
+  const a = await env.QA_DATA.get(AUDOK(cid, seq, "a"));
+  return { q: q === "1" ? "saved" : q === "0" ? "failed" : "pending", a: a === "1" ? "saved" : a === "0" ? "failed" : "pending" };
+}
+
 const K = { idx: "calls:index", call: (id) => "call:" + id, ratings: (id) => "ratings:" + id, issues: "issues:list", fixes: "fixes:list", jobs: "sync:jobs" };
 let TOKEN = "", TOKEN_AT = 0;
 
@@ -112,7 +255,7 @@ async function buildMonth(env, ym, errors) {
   return out;
 }
 function monthsToScan(full) {
-  const now = new Date(), out = [], n = full ? 14 : 2;
+  const now = new Date(), out = [], n = full ? 14 : 1;
   for (let i = 0; i < n; i++) { const d = new Date(now.getFullYear(), now.getMonth() - i, 1); out.push(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`); }
   return out;
 }
@@ -226,7 +369,7 @@ async function rebuildSummary(env) {
 }
 
 async function upsertCalls(env, items) {
-  let added = 0, turnsAdded = 0;
+  let added = 0, turnsAdded = 0, capStat = null;
   if (hasDB(env)) {
     for (const it of items) {
       const c = it.call;
@@ -250,12 +393,13 @@ async function upsertCalls(env, items) {
   let idx = [];
   try { idx = JSON.parse((await env.QA_DATA.get(K.idx)) || "[]"); } catch (_) { idx = []; }
   const known = new Set(idx);
+  const sum0 = await loadSummary(env);
+  const byId = new Map(sum0.map((x) => [x.call_id, x]));
   const changed = [];
   for (const it of items) {
     const id = it.call.call_id;
-    const raw = known.has(id) ? await env.QA_DATA.get(K.call(id)) : null;
-    const prevTurns = raw ? (JSON.parse(raw).turns || []).length : -1;
-    if (known.has(id) && prevTurns === (it.turns || []).length) continue;
+    const prev = byId.get(id);
+    if (known.has(id) && prev && Number(prev.turns_count) === (it.turns || []).length) continue;
     await env.QA_DATA.put(K.call(id), JSON.stringify(it));
     if (!known.has(id)) { known.add(id); idx.push(id); added++; }
     turnsAdded += it.turns.length;
@@ -276,17 +420,26 @@ async function upsertCalls(env, items) {
 
 async function runSync(env, months) {
   const started = new Date().toISOString(), errors = [];
-  let added = 0, turnsAdded = 0;
+  let added = 0, turnsAdded = 0, capStat = null;
   for (const ym of months) {
     try {
       const built = await buildMonth(env, ym, errors);
       const r = await upsertCalls(env, built);
       added += r.added; turnsAdded += r.turnsAdded;
+      const cstart = await getStart(env);
+      const fresh = built.filter((it) => !cstart || (it.call.start_at || '') >= cstart);
+      if (fresh.length) {
+        try {
+          const filled = await fillAnswerPaths(env, fresh);
+          const capRes = await captureTurns(env, fresh, 14);
+          capStat = { filled, ...capRes };
+        } catch (e) { errors.push("capture:" + String(e.message || e).slice(0, 40)); }
+      }
     } catch (e) { errors.push("month:" + ym + ":" + String(e.message || e).slice(0, 40)); }
   }
   const job = { started_at: started, finished_at: new Date().toISOString(), status: errors.length ? "partial" : "ok", months_scanned: months.join(","), calls_new: added, turns_new: turnsAdded, errors: errors.slice(0, 4).join(" | ") };
   if (added > 0 || turnsAdded > 0 || errors.length) await saveJob(env, job);
-  return { ok: true, ...job };
+  return { ok: true, ...job, capture: capStat };
 }
 async function saveJob(env, job) {
   if (hasDB(env)) {
@@ -318,6 +471,9 @@ async function listCalls(env, f) {
   let sum = await loadSummary(env);
   if (!sum.length) sum = await rebuildSummary(env);
   let out = sum;
+  const startAt = await getStart(env);
+  if (startAt && f.archive !== "1") out = out.filter((c) => (c.start_at || "") >= startAt);
+  if (startAt && f.archive === "1") out = out.filter((c) => (c.start_at || "") < startAt);
   if (f.search) { const q = f.search.toLowerCase(); out = out.filter((c) => (c.call_id || "").toLowerCase().includes(q) || (c.phone || "").includes(q)); }
   if (f.from) out = out.filter((c) => (c.start_at || "") >= f.from);
   if (f.to) out = out.filter((c) => (c.start_at || "") <= f.to + "T23:59:59");
@@ -345,6 +501,12 @@ async function getCall(env, id) {
   if (!raw) return null;
   const d = JSON.parse(raw);
   d.ratings = JSON.parse((await env.QA_DATA.get(K.ratings(id))) || "[]");
+  for (const t of (d.turns || [])) {
+    const st = await turnState(env, id, t.seq);
+    t.q_state = st.q; t.a_state = st.a;
+    t.question_transcript = await env.QA_DATA.get(TRK(id, t.seq, "q"));
+    t.answer_transcript = await env.QA_DATA.get(TRK(id, t.seq, "a"));
+  }
   const sum = await loadSummary(env);
   const s = sum.find((x) => x.call_id === id);
   if (s) { d.call.avg_rating = s.avg_rating; d.call.avg_response = s.avg_response; d.call.suspicion = s.suspicion; d.call.flags = s.flags; }
@@ -554,6 +716,13 @@ async function issueDetail(env, id) {
 }
 
 /* ---------- API ---------- */
+async function audioKey(env, key) {
+  if (!/^audio:[0-9a-f]+:\d+:[qa]$/.test(key)) return new Response("bad key", { status: 400 });
+  const v = await env.QA_DATA.get(key, { type: "arrayBuffer" });
+  if (!v) return new Response("not found", { status: 404 });
+  return new Response(v, { headers: { "Content-Type": "audio/wav", "Cache-Control": "private, max-age=86400" } });
+}
+
 const J = (o, s = 200) => new Response(JSON.stringify(o), { status: s, headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" } });
 
 async function handleApi(req, env, url) {
@@ -583,14 +752,37 @@ async function handleApi(req, env, url) {
   // כל שאר נקודות הקצה דורשות התחברות
   if (!(await authed(req, env))) return J({ error: "unauthorized" }, 401);
 
-  if (p === "/api/stats") return J(await getStats(env));
+  if (p === "/api/capture") {
+    const cid = url.searchParams.get("call_id");
+    const raw = cid ? await env.QA_DATA.get(K.call(cid)) : null;
+    if (!raw) return J({ error: "call_not_found" }, 404);
+    const d = JSON.parse(raw);
+    const filled = await fillAnswerPaths(env, [d]);
+    const res = await captureTurns(env, [d], Number(url.searchParams.get("budget") || 8));
+    const states = [];
+    for (const t of (d.turns || [])) states.push({ seq: t.seq, ...(await turnState(env, cid, t.seq)) });
+    return J({ ok: true, filled, ...res, states });
+  }
+  if (p === "/api/collection") return J({ start: await getStart(env) });
+  if (p === "/api/collection/start" && req.method === "POST") {
+    const at = new Date().toISOString();
+    await env.QA_DATA.put(START_KEY, at);
+    MEM = { at: 0, data: null };
+    return J({ ok: true, start: at });
+  }
+  if (p === "/api/stats") {
+    const st = await getStats(env);
+    st.collection_start = await getStart(env);
+    return J(st);
+  }
   if (p === "/api/rebuild") { const r = await rebuildSummary(env); return J({ ok: true, calls: r.length }); }
   if (p === "/api/calls") {
     const f = {
       search: url.searchParams.get("search") || "", from: url.searchParams.get("from") || "",
       to: url.searchParams.get("to") || "", rating: url.searchParams.get("rating") || "",
       missing: url.searchParams.get("missing") || "", suspicious: url.searchParams.get("suspicious") || "",
-      offset: url.searchParams.get("offset") || "0", limit: url.searchParams.get("limit") || "25"
+      offset: url.searchParams.get("offset") || "0", limit: url.searchParams.get("limit") || "25",
+      archive: url.searchParams.get("archive") || ""
     };
     const r = await listCalls(env, f);
     const arr = Array.isArray(r) ? r : r.calls;
@@ -729,7 +921,12 @@ export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
     try {
-      if (url.pathname === "/audio") { if (!(await authed(req, env))) return J({ error: "unauthorized" }, 401); return await audio(env, url); }
+      if (url.pathname === "/audio") {
+      if (!(await authed(req, env))) return J({ error: "unauthorized" }, 401);
+      const k = url.searchParams.get("k");
+      if (k) return await audioKey(env, k);
+      return await audio(env, url);
+    }
       if (url.pathname.startsWith("/api/") || url.pathname === "/sync") return await handleApi(req, env, url);
       if (url.pathname === "/assets/app.css") return new Response(CSS, { headers: { "Content-Type": "text/css; charset=utf-8", "Cache-Control": "public, max-age=86400" } });
       if (url.pathname === "/healthz") return J({ ok: true, db: hasDB(env) });

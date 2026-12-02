@@ -59,6 +59,7 @@ const dt = s => !s ? 'חסר' : new Date(s).toLocaleString('he-IL',{timeZone:'As
 const dur = s => { if(s==null) return 'חסר'; const t=Math.round(+s); if(t<60) return t+' שנ׳'; const m=Math.floor(t/60), r=t%60; return m+' דק׳'+(r?' '+r+' שנ׳':''); };
 const sec = s => s==null||isNaN(s) ? 'חסר' : Number(s).toFixed(1)+' שנ׳';
 const ratePill = v => v==null?'<span class="pill pill-muted">לא דורג</span>':(v>=3.5?'<span class="pill pill-green">'+Number(v).toFixed(1)+'</span>':v>=2.5?'<span class="pill pill-gold">'+Number(v).toFixed(1)+'</span>':'<span class="pill pill-red">'+Number(v).toFixed(1)+'</span>');
+const stPill = st => st==='saved'?'<span class="pill pill-green">נשמר</span>':st==='failed'?'<span class="pill pill-red">נכשל</span>':'<span class="pill pill-muted">ממתין</span>';
 const mask = p => !p?'חסר':(String(p).length>5 ? String(p).slice(0,3)+'****'+String(p).slice(-2) : p);
 
 const _cache = new Map();
@@ -81,8 +82,16 @@ async function boot(){
   const me = await API('/api/me').catch(()=>({authed:false}));
   if(!me.authed){ renderLogin(); return; }
   route();
+  startAuto(20000);
 }
-window.addEventListener('hashchange', ()=>{ if(location.hash!=='#/login') route(); });
+let autoRefresh = null;
+function startAuto(ms){
+  stopAuto();
+  autoRefresh = setInterval(()=>{ const h=location.hash||'#/'; if(h==='#/'||h==='#/calls') route(true); }, ms);
+}
+function stopAuto(){ if(autoRefresh){ clearInterval(autoRefresh); autoRefresh=null; } }
+window.addEventListener('beforeunload', stopAuto);
+window.addEventListener('hashchange', ()=>{ if(location.hash!=='#/login'){ route(); startAuto(20000); } else stopAuto(); });
 
 function shell(active, body){
   return `<div class="flex items-center justify-between gap-4 mb-6" style="display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap">
@@ -136,8 +145,14 @@ async function route(){
 
 async function renderDash(){
   const s = await API('/api/stats');
+  const startAt = s.collection_start || '';
   const max = Math.max(1, ...(s.by_day||[]).map(d=>d.n));
   document.getElementById('app').innerHTML = shell('dash', `
+    <div class="cardx" style="padding:14px;margin-bottom:14px;display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:center">
+      <div><strong style="font-size:15px">תקופת איסוף חדשה</strong>
+        <p class="muted" style="margin:4px 0 0;font-size:13px">החל מ־${startAt?dt(startAt):'—'} נאספות רק שיחות חדשות. השיחות הישנות נשמרות בארכיון ולא נמחקו.</p></div>
+      <a href="#/calls" class="btn" style="text-decoration:none">לרשימת השיחות החדשות</a>
+    </div>
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px">
       ${[['שיחות',s.calls],['תורות',s.turns],['הקלטות מקושרות',s.recordings],['שיחות חשודות',s.suspicious||0],['דירוגים',s.ratings],['תקלות',s.issues],['זמן תגובה ממוצע',(s.avg_response!=null?s.avg_response+' שנ׳':'חסר')],['תורות עם נתון חסר',s.missing]]
         .map(([l,n])=>`<div class="cardx" style="padding:16px"><div class="kpi-n">${n}</div><div class="muted" style="font-size:13px;margin-top:4px">${l}</div></div>`).join('')}
@@ -172,7 +187,10 @@ async function renderCalls(append){
       <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap">
         <div><h2 class="font-heading" style="font-size:20px;margin:0">שיחות</h2>
           <p class="muted" style="margin:4px 0 0;font-size:13px">חיפוש בתמלולים ובמזהים, סינון ושליחה לבדיקה מרוכזת.</p></div>
-        <span class="pill pill-muted">${rows.length} מתוך ${total} שיחות</span>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <span class="pill pill-muted">${rows.length} מתוך ${total} שיחות</span>
+          <button class="btn" onclick="callFilters.archive=callFilters.archive==='1'?'':'1';callPage.offset=0;renderCalls()">${callFilters.archive==='1'?'← חזרה לתקופה החדשה':'הצג ארכיון (שיחות ישנות)'}</button>
+        </div>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:14px">
         <input class="inp" style="flex:1;min-width:220px" placeholder="חיפוש חופשי בתמלולים, מספר שיחה או טלפון" value="${esc(callFilters.search)}" oninput="callFilters.search=this.value" onkeydown="if(event.key==='Enter')renderCalls()">
@@ -193,7 +211,7 @@ async function renderCalls(append){
           <option value="">כל השיחות</option>
           <option value="1" ${callFilters.suspicious==='1'?'selected':''}>רק שיחות חשודות</option>
         </select>
-        <button class="btn" onclick="callFilters={search:'',from:'',to:'',rating:'',status:'',missing:'',suspicious:''};renderCalls()">איפוס סינון</button>
+        <button class="btn" onclick="callFilters={search:'',from:'',to:'',rating:'',status:'',missing:'',suspicious:'',archive:''};renderCalls()">איפוס סינון</button>
       </div>
     </div>
     ${rows.length?`<div class="cardx" style="overflow:hidden"><table>
@@ -206,7 +224,7 @@ async function renderCalls(append){
       ${callPage.offset + rows.length < total ? `<div style="padding:12px;text-align:center"><button class="btn" onclick="callPage.offset+=callPage.limit;renderCalls(true)">טען עוד (${total - callPage.offset - rows.length} נותרו)</button></div>` : ''}
       </div>`
     :`<div class="cardx" style="padding:40px;text-align:center"><h3 class="font-heading" style="margin:0 0 6px">לא נמצאו שיחות</h3>
-      <p class="muted" style="margin:0">כשהנתונים ייובאו הן יופיעו כאן. אפשר גם לנקות את הסינון כדי לראות את כל השיחות.</p></div>`}
+      <p class="muted" style="margin:0">${callFilters.archive==='1'?'אין שיחות בארכיון.':'תקופת האיסוף החדשה החלה. בצעו שיחה בקו והיא תופיע כאן אוטומטית תוך שניות. שיחות מלפני תחילת האיסוף נמצאות בארכיון.'}</p></div>`}
   `);
 }
 
@@ -237,13 +255,13 @@ async function renderCall(id){
         </div>
         <p class="muted" style="margin:6px 0 0;font-size:12px">${dt(t.enter_at)} · משך ${dur(t.duration_sec)} · תגובת API: ${sec(t.response_sec)}</p>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:10px" class="grid2">
-          <div><div class="muted" style="font-size:12px;font-weight:600;margin-bottom:4px">שאלת המשתמש</div>
-            <p style="margin:0;font-size:14px">${t.question_transcript?esc(t.question_transcript):'<span class="muted">תמלול חסר</span>'}</p>
-            ${t.question_path?`<audio controls preload="none" src="/audio?path=${encodeURIComponent(t.question_path)}" onerror="this.outerHTML='<span class=muted>ההקלטה אינה זמינה</span>'"></audio>`:'<p class="muted" style="font-size:12px;margin:6px 0 0">אין נתיב הקלטה</p>'}
+          <div><div class="muted" style="font-size:12px;font-weight:600;margin-bottom:4px">שאלת המשתמש ${stPill(t.q_state)}</div>
+            <p style="margin:0 0 8px;font-size:14px">${t.question_transcript?esc(t.question_transcript):'<span class="muted">'+(t.q_state==='saved'?'ממתין לתמלול':'תמלול טרם נקלט')+'</span>'}</p>
+            ${t.q_state==='saved'?`<audio controls preload="none" src="/audio?k=${encodeURIComponent('audio:'+c.call_id+':'+t.seq+':q')}"></audio>`:(t.q_state==='failed'?'<span class="pill pill-red">הקלטה לא נשמרה</span>':'<span class="pill pill-muted">ממתין לקליטה</span>')}
           </div>
-          <div><div class="muted" style="font-size:12px;font-weight:600;margin-bottom:4px">תשובת העוזר</div>
-            <p style="margin:0;font-size:14px">${t.answer_transcript?esc(t.answer_transcript):'<span class="muted">תמלול תשובה אינו זמין (הקובץ נמחק בימות)</span>'}</p>
-            ${t.answer_path?`<p class="muted" style="font-size:11px;margin:6px 0 0;direction:ltr;text-align:left">${esc(t.answer_path)}</p>`:''}
+          <div><div class="muted" style="font-size:12px;font-weight:600;margin-bottom:4px">תשובת העוזר ${stPill(t.a_state)}</div>
+            <p style="margin:0 0 8px;font-size:14px">${t.answer_transcript?esc(t.answer_transcript):'<span class="muted">'+(t.a_state==='saved'?'ממתין לתמלול':(t.answer_path?'התשובה טרם נשמרה':'אין נתיב תשובה'))+'</span>'}</p>
+            ${t.a_state==='saved'?`<audio controls preload="none" src="/audio?k=${encodeURIComponent('audio:'+c.call_id+':'+t.seq+':a')}"></audio>`:(t.a_state==='failed'?'<span class="pill pill-red">קובץ התשובה נמחק בימות</span>':'<span class="pill pill-muted">ממתין לשמירה</span>')}
           </div>
         </div>
         <div style="margin-top:12px;border-top:1px solid hsl(var(--border));padding-top:10px">
