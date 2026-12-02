@@ -150,8 +150,9 @@ async function renderDash(){
   document.getElementById('app').innerHTML = shell('dash', `
     <div class="cardx" style="padding:14px;margin-bottom:14px;display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:center">
       <div><strong style="font-size:15px">תקופת איסוף חדשה</strong>
-        <p class="muted" style="margin:4px 0 0;font-size:13px">החל מ־${startAt?dt(startAt):'—'} נאספות רק שיחות חדשות. השיחות הישנות נשמרות בארכיון ולא נמחקו.</p></div>
-      <a href="#/calls" class="btn" style="text-decoration:none">לרשימת השיחות החדשות</a>
+        <p class="muted" style="margin:4px 0 0;font-size:13px">החל מ־${startAt?dt(startAt):'—'} נאספות רק שיחות חדשות. ${s.archive_calls?('בארכיון ' + s.archive_calls + ' שיחות ישנות, לא נמחקו.'):''}</p></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap"><a href="#/calls" class="btn" style="text-decoration:none">שיחות חדשות</a>
+      <a href="#/calls" onclick="callFilters.archive='1';callFilters.search='';setTimeout(()=>renderCalls(),50)" class="btn" style="text-decoration:none">הצג ארכיון</a></div>
     </div>
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px">
       ${[['שיחות',s.calls],['תורות',s.turns],['הקלטות מקושרות',s.recordings],['שיחות חשודות',s.suspicious||0],['דירוגים',s.ratings],['תקלות',s.issues],['זמן תגובה ממוצע',(s.avg_response!=null?s.avg_response+' שנ׳':'חסר')],['תורות עם נתון חסר',s.missing]]
@@ -174,7 +175,7 @@ async function renderDash(){
     </div>`);
 }
 
-let callFilters = {search:'',from:'',to:'',rating:'',status:'',missing:'',suspicious:''};
+let callFilters = { archive:'',search:'',from:'',to:'',rating:'',status:'',missing:'',suspicious:''};
 let callPage = {offset:0, limit:25};
 async function renderCalls(append){
   if(!append) callPage.offset = 0;
