@@ -5,6 +5,10 @@ const YM = "https://www.call2all.co.il/ym/api";
 const AUD = (cid, seq, kind) => `audio:${cid}:${seq}:${kind}`;
 const AUDOK = (cid, seq, kind) => `audio:${cid}:${seq}:${kind}:ok`;
 const TRK = (cid, seq, kind) => `tr:${cid}:${seq}:${kind}`;
+function localIso() {
+  const parts = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Jerusalem", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" }).format(new Date());
+  return parts.replace(" ", "T");
+}
 const START_KEY = "collection:start";
 
 async function getStart(env) {
@@ -252,6 +256,19 @@ async function buildMonth(env, ym, errors) {
         data_missing: (q && am) ? 0 : 1,
       };
     });
+    // תורות בלי הקלטה ובלי תשובה אינן תור — נרשמות כאירוע מערכת
+    const realTurns = [];
+    for (const t of turns) {
+      if (!t.question_path && !t.answer_path) {
+        sysEvents.push({ kind: "no_audio", at: t.enter_at, audio_path: null, text: "כניסה ללא הקלטה וללא תשובה" });
+        continue;
+      }
+      t.seq = realTurns.length + 1;
+      realTurns.push(t);
+    }
+    turns.length = 0;
+    turns.push(...realTurns);
+
     // תשובות שלא שויכו לאף שאלה — הודעות מערכת (פתיח/ביקשו שוב וכו')
     const firstExit = c.entries.length ? new Date(c.entries[0].exit || c.entries[0].enter).getTime() : 0;
     for (const a of apis) {
@@ -785,7 +802,7 @@ async function handleApi(req, env, url) {
   }
   if (p === "/api/collection") return J({ start: await getStart(env) });
   if (p === "/api/collection/start" && req.method === "POST") {
-    const at = new Date().toISOString();
+    const at = localIso();
     await env.QA_DATA.put(START_KEY, at);
     MEM = { at: 0, data: null };
     return J({ ok: true, start: at });
