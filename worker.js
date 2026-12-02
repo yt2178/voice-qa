@@ -82,7 +82,7 @@ async function dirCache(env, path, ttlSec) {
 }
 
 /* לכידת אודיו לכל תור חדש + תמלול. מחזיר סיכום */
-async function captureTurns(env, items, budget) {
+async function captureTurns(env, items, budget, force) {
   let saved = 0, failed = 0, transcribed = 0, left = budget || 12;
   if (!items.length) return { saved, failed, transcribed };
   const ansFiles = await dirCache(env, "ivr2:9/r", 300).catch(() => []);
@@ -90,10 +90,11 @@ async function captureTurns(env, items, budget) {
     const cid = it.call.call_id;
     for (const t of it.turns) {
       if (left <= 0) return { saved, failed, transcribed };
-      const qPath = t.question_path ? "ivr2:" + t.question_path : null;
-      const aPath = t.answer_path ? "ivr2:" + t.answer_path : null;
+      const norm = (p) => { let x = String(p).replace(/^\/+/, ""); if (!/\.[a-z0-9]{2,4}$/i.test(x)) x += ".wav"; return "ivr2:" + x; };
+      const qPath = t.question_path ? norm(t.question_path) : null;
+      const aPath = t.answer_path ? norm(t.answer_path) : null;
 
-      if (qPath && !(await env.QA_DATA.get(AUDOK(cid, t.seq, "q")))) {
+      if (qPath && (force || !(await env.QA_DATA.get(AUDOK(cid, t.seq, "q"))))) {
         const b = await ymBin(env, qPath);
         if (b) {
           await env.QA_DATA.put(AUD(cid, t.seq, "q"), b);
@@ -104,7 +105,7 @@ async function captureTurns(env, items, budget) {
         } else { await env.QA_DATA.put(AUDOK(cid, t.seq, "q"), "0"); failed++; left--; }
       }
 
-      if (aPath && !(await env.QA_DATA.get(AUDOK(cid, t.seq, "a")))) {
+      if (aPath && (force || !(await env.QA_DATA.get(AUDOK(cid, t.seq, "a"))))) {
         const b = await ymBin(env, aPath);
         if (b) {
           await env.QA_DATA.put(AUD(cid, t.seq, "a"), b);
@@ -559,6 +560,10 @@ async function getStats(env) {
   }
   let sum = await loadSummary(env);
   if (!sum.length) sum = await rebuildSummary(env);
+  const startAt = await getStart(env);
+  const allSum = sum;
+  sum = startAt ? sum.filter((c) => (c.start_at || "") >= startAt) : sum;
+  const archiveCalls = startAt ? allSum.filter((c) => (c.start_at || "") < startAt).length : 0;
   const turns = sum.reduce((s, c) => s + (c.turns_count || 0), 0);
   const recs = sum.reduce((a, c) => a + (c.q_count || 0), 0);
   const missing = sum.reduce((s, c) => s + (c.missing || 0), 0);
@@ -571,7 +576,7 @@ async function getStats(env) {
   const avgResp = (() => { const v = sum.map((c) => c.avg_response).filter((x) => x != null); return v.length ? Math.round(v.reduce((a, b) => a + b, 0) / v.length) : null; })();
   let issues = 0;
   try { issues = JSON.parse((await env.QA_DATA.get("issues:auto")) || "[]").length; } catch (_) { issues = 0; }
-  return { calls: sum.length, turns, recordings: recs, missing, ratings: rated, issues, suspicious, low_rated: lowRated, avg_response: avgResp, by_day, confidence: [] };
+  return { calls: sum.length, turns, recordings: recs, missing, ratings: rated, issues, suspicious, low_rated: lowRated, avg_response: avgResp, by_day, confidence: [], archive_calls: archiveCalls, collection_start: startAt };
 }
 
 async function listIssues(env) {
@@ -758,7 +763,7 @@ async function handleApi(req, env, url) {
     if (!raw) return J({ error: "call_not_found" }, 404);
     const d = JSON.parse(raw);
     const filled = await fillAnswerPaths(env, [d]);
-    const res = await captureTurns(env, [d], Number(url.searchParams.get("budget") || 8));
+    const res = await captureTurns(env, [d], Number(url.searchParams.get("budget") || 8), url.searchParams.get("force") === "1");
     const states = [];
     for (const t of (d.turns || [])) states.push({ seq: t.seq, ...(await turnState(env, cid, t.seq)) });
     return J({ ok: true, filled, ...res, states });
@@ -930,7 +935,7 @@ export default {
       if (url.pathname.startsWith("/api/") || url.pathname === "/sync") return await handleApi(req, env, url);
       if (url.pathname === "/assets/app.css") return new Response(CSS, { headers: { "Content-Type": "text/css; charset=utf-8", "Cache-Control": "public, max-age=86400" } });
       if (url.pathname === "/healthz") return J({ ok: true, db: hasDB(env) });
-      return new Response(HTML, { headers: { "Content-Type": "text/html; charset=utf-8", "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer" } });
+      return new Response(HTML, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache, must-revalidate", "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer" } });
     } catch (e) { return J({ error: "server_error" }, 500); }
   },
   async scheduled(event, env, ctx) { ctx.waitUntil(runSync(env, monthsToScan(false))); },
