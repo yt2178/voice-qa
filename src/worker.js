@@ -1,5 +1,6 @@
 /* voice-qa — מערכת בקרת איכות לעוזר הקולי. Worker + D1 (או KV כגיבוי). */
 const YM = "https://www.call2all.co.il/ym/api";
+const VERSION = "1.3.0";
 
 /* לכידת אודיו ותמלולים — מודול נפרד שמצורף ל-worker בזמן build */
 const AUD = (cid, seq, kind) => `audio:${cid}:${seq}:${kind}`;
@@ -10,6 +11,62 @@ function localIso() {
   return parts.replace(" ", "T");
 }
 const START_KEY = "collection:start";
+const EVENTS_KEY = "events:log";
+
+async function logEvent(env, level, type, data) {
+  try {
+    const arr = JSON.parse((await env.QA_DATA.get(EVENTS_KEY)) || "[]");
+    arr.unshift(Object.assign({ at: new Date().toISOString(), level, type }, data || {}));
+    await env.QA_DATA.put(EVENTS_KEY, JSON.stringify(arr.slice(0, 200)));
+  } catch (_) {}
+}
+
+async function getHealth(env) {
+  const checks = {};
+  let kvOk = true;
+  const t0 = Date.now();
+  try { await env.QA_DATA.get("health:ping"); } catch (_) { kvOk = false; }
+  checks.kv = { ok: kvOk, ms: Date.now() - t0 };
+  checks.worker = { ok: true, version: VERSION };
+  let jobs = [];
+  try { jobs = JSON.parse((await env.QA_DATA.get(K.jobs)) || "[]"); } catch (_) {}
+  const last = jobs[0] || null;
+  const hbRaw = Number((await env.QA_DATA.get("meta:hb_sync")) || "0");
+  const lastMs = hbRaw || (last ? Date.parse(last.finished_at || last.started_at || "") : NaN);
+  const ageSec = isNaN(lastMs) ? null : Math.round((Date.now() - lastMs) / 1000);
+  checks.sync = { ok: ageSec != null && ageSec < 1500, last_at: (hbRaw ? new Date(hbRaw).toISOString() : (last ? (last.finished_at || last.started_at) : null)), age_sec: ageSec, status: last ? last.status : null, errors: last ? last.errors : "" };
+  let _sumPre = []; try { _sumPre = await loadSummary(env); } catch (_) {}
+  const _startPre = await getStart(env);
+  const cur_turns = (_startPre ? _sumPre.filter((c) => (c.start_at || "") >= _startPre) : _sumPre).reduce((a, c) => a + (c.turns_count || 0), 0);
+  const capAt = await env.QA_DATA.get("meta:lastcapture");
+  const capMs = capAt ? Date.parse(capAt) : NaN;
+  checks.capture = { ok: (!isNaN(capMs) && (Date.now() - capMs) < 86400000) || (cur_turns === 0), last_at: capAt || null, age_sec: isNaN(capMs) ? null : Math.round((Date.now() - capMs) / 1000) };
+  let sum = [];
+  try { sum = await loadSummary(env); } catch (_) {}
+  const startAt = await getStart(env);
+  const cur = startAt ? sum.filter((c) => (c.start_at || "") >= startAt) : sum;
+  checks.collection = { start: startAt, current_calls: cur.length, current_turns: cur.reduce((a, c) => a + (c.turns_count || 0), 0), archive_calls: sum.length - cur.length };
+  checks.storage = { calls: sum.length, turns: sum.reduce((a, c) => a + (c.turns_count || 0), 0), audio_saved: sum.reduce((a, c) => a + (c.q_count || 0), 0), transcriptions: sum.reduce((a, c) => a + (c.t_count || 0), 0) };
+  const degraded = Object.keys(checks).filter((k) => checks[k] && checks[k].ok === false);
+  return { ok: degraded.length === 0, degraded, checks, at: new Date().toISOString() };
+}
+
+async function makeBackup(env) {
+  let sum = [];
+  try { sum = await loadSummary(env); } catch (_) {}
+  const idx = JSON.parse((await env.QA_DATA.get(K.idx)) || "[]");
+  const ratings = {};
+  for (const id of idx.slice(0, 400)) {
+    const r = await env.QA_DATA.get(K.ratings(id));
+    if (r && r !== "[]") ratings[id] = JSON.parse(r);
+  }
+  const snap = { at: new Date().toISOString(), collection_start: await getStart(env), summary: sum, ratings, issues: JSON.parse((await env.QA_DATA.get(K.issues)) || "[]"), fixes: JSON.parse((await env.QA_DATA.get(K.fixes)) || "[]") };
+  const body = JSON.stringify(snap);
+  await env.QA_DATA.put("backup:latest", body);
+  await env.QA_DATA.put("backup:meta", JSON.stringify({ at: snap.at, bytes: body.length, calls: sum.length }));
+  return { at: snap.at, bytes: body.length, calls: sum.length, ratings: Object.keys(ratings).length };
+}
+
 
 async function getStart(env) {
   return (await env.QA_DATA.get(START_KEY)) || "";
@@ -89,6 +146,7 @@ async function dirCache(env, path, ttlSec) {
 async function captureTurns(env, items, budget, force) {
   let saved = 0, failed = 0, transcribed = 0, left = budget || 12;
   if (!items.length) return { saved, failed, transcribed };
+  await beat(env, "capture");
   const ansFiles = await dirCache(env, "ivr2:9/r", 300).catch(() => []);
   for (const it of items) {
     const cid = it.call.call_id;
@@ -119,6 +177,7 @@ async function captureTurns(env, items, budget, force) {
       }
     }
   }
+  if (saved > 0) { try { await env.QA_DATA.put("meta:lastcapture", new Date().toISOString()); } catch (_) {} }
   return { saved, failed, transcribed };
 }
 
@@ -451,8 +510,18 @@ async function upsertCalls(env, items) {
   return { added, turnsAdded };
 }
 
+async function beat(env, kind) {
+  try {
+    const key = "meta:hb_" + kind;
+    const prev = Number((await env.QA_DATA.get(key)) || "0");
+    const now = Date.now();
+    if (now - prev > 540000) await env.QA_DATA.put(key, String(now));
+  } catch (_) {}
+}
+
 async function runSync(env, months) {
   const started = new Date().toISOString(), errors = [];
+  await beat(env, "sync");
   let added = 0, turnsAdded = 0, capStat = null;
   for (const ym of months) {
     try {
@@ -807,6 +876,10 @@ async function handleApi(req, env, url) {
     MEM = { at: 0, data: null };
     return J({ ok: true, start: at });
   }
+  if (p === "/api/health") return J(await getHealth(env));
+  if (p === "/api/events") return J({ events: JSON.parse((await env.QA_DATA.get(EVENTS_KEY)) || "[]") });
+  if (p === "/api/backup" && req.method === "POST") { const r = await makeBackup(env); await logEvent(env, "info", "backup_created", { calls: r.calls }); return J({ ok: true, ...r }); }
+  if (p === "/api/backup" ) { const raw = await env.QA_DATA.get("backup:latest"); if (!raw) return J({ error: "no_backup" }, 404); return new Response(raw, { headers: { "Content-Type": "application/json; charset=utf-8", "Content-Disposition": 'attachment; filename="voice-qa-backup.json"', "Cache-Control": "no-store" } }); }
   if (p === "/api/stats") {
     const st = await getStats(env);
     st.collection_start = await getStart(env);
@@ -967,7 +1040,7 @@ export default {
       if (url.pathname.startsWith("/api/") || url.pathname === "/sync") return await handleApi(req, env, url);
       if (url.pathname === "/assets/app.css") return new Response(CSS, { headers: { "Content-Type": "text/css; charset=utf-8", "Cache-Control": "public, max-age=86400" } });
       if (url.pathname === "/healthz") return J({ ok: true, db: hasDB(env) });
-      return new Response(HTML, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache, must-revalidate", "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer" } });
+      return new Response(HTML, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache, must-revalidate", "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Strict-Transport-Security": "max-age=31536000; includeSubDomains", "Permissions-Policy": "camera=(), microphone=(), geolocation=()", "Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'" } });
     } catch (e) { return J({ error: "server_error" }, 500); }
   },
   async scheduled(event, env, ctx) { ctx.waitUntil(runSync(env, monthsToScan(false))); },

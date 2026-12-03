@@ -104,6 +104,7 @@ function shell(active, body){
         <a href="#/issues" class="${active==='issues'?'on':''}">תקלות</a>
         <a href="#/fixes" class="${active==='fixes'?'on':''}">תיקונים</a>
         <a href="#/sync" class="${active==='sync'?'on':''}">סנכרון</a>
+        <a href="#/monitor" class="${active==='monitor'?'on':''}">ניטור</a>
         <a href="#/export" class="${active==='export'?'on':''}">ייצוא</a>
       </nav>
       <button class="btn" onclick="logout()">יציאה</button>
@@ -140,6 +141,7 @@ async function route(){
   if(h.startsWith('/fixes')) return renderFixes();
   if(h.startsWith('/sync')) return renderSync();
   if(h.startsWith('/export')) return renderExport();
+  if(h.startsWith('/monitor')) return renderMonitor();
   return renderDash();
 }
 
