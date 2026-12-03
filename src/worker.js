@@ -48,7 +48,11 @@ async function getHealth(env) {
   checks.collection = { start: startAt, current_calls: cur.length, current_turns: cur.reduce((a, c) => a + (c.turns_count || 0), 0), archive_calls: sum.length - cur.length };
   checks.storage = { calls: sum.length, turns: sum.reduce((a, c) => a + (c.turns_count || 0), 0), audio_saved: sum.reduce((a, c) => a + (c.q_count || 0), 0), transcriptions: sum.reduce((a, c) => a + (c.t_count || 0), 0) };
   const degraded = Object.keys(checks).filter((k) => checks[k] && checks[k].ok === false);
-  return { ok: degraded.length === 0, degraded, checks, at: new Date().toISOString() };
+  for (const k in checks) checks[k].status = checks[k].ok === true ? "ok" : checks[k].ok === false ? "fail" : "unknown";
+  const core = ["worker", "kv", "sync"];
+  const hardFail = core.some((k) => checks[k] && checks[k].ok === false);
+  const overall = hardFail ? "fail" : degraded.length ? "warn" : "ok";
+  return { ok: overall !== "fail", status: overall, degraded, checks, at: new Date().toISOString() };
 }
 
 async function makeBackup(env) {
@@ -821,6 +825,28 @@ async function issueDetail(env, id) {
   return { issue, calls, fixes: relatedFixes, testruns: relatedRuns, total_calls: autoIssue ? autoIssue.count : calls.length };
 }
 
+
+/* ---------- Rate limiting (in-memory per isolate, zero KV writes) ---------- */
+const RL = new Map();
+function rlHit(req, bucket, limit, windowMs) {
+  const ip = req.headers.get("CF-Connecting-IP") || req.headers.get("X-Forwarded-For") || "unknown";
+  const key = bucket + "|" + ip;
+  const now = Date.now();
+  let rec = RL.get(key);
+  if (!rec || now >= rec.reset) { rec = { n: 0, reset: now + windowMs }; RL.set(key, rec); }
+  rec.n++;
+  if (RL.size > 4000) { for (const [k, v] of RL) if (now >= v.reset) RL.delete(k); }
+  if (rec.n > limit) return { ok: false, retry: Math.max(1, Math.ceil((rec.reset - now) / 1000)) };
+  return { ok: true };
+}
+function rlBucket(p, method) {
+  if (p === "/api/login") return ["login", 10, 600000];
+  if (p === "/audio") return ["audio", 300, 60000];
+  if (p === "/api/rebuild" || p === "/api/capture" || p === "/api/backup" || p === "/api/export" || p === "/api/migrate-d1") return ["heavy", 6, 60000];
+  if (method !== "GET") return ["write", 60, 60000];
+  return ["read", 240, 60000];
+}
+
 /* ---------- API ---------- */
 async function audioKey(env, key) {
   if (!/^audio:[0-9a-f]+:\d+:[qa]$/.test(key)) return new Response("bad key", { status: 400 });
@@ -833,6 +859,23 @@ const J = (o, s = 200) => new Response(JSON.stringify(o), { status: s, headers: 
 
 async function handleApi(req, env, url) {
   const p = url.pathname;
+  const [bName, bLimit, bWin] = rlBucket(p, req.method);
+  let rl = rlHit(req, bName, bLimit, bWin);
+  if (rl.ok) {
+    const bind = { login: env.RL_LOGIN, heavy: env.RL_HEAVY, audio: env.RL_AUDIO, write: env.RL_WRITE, read: env.RL_READ }[bName];
+    if (bind && bind.limit) {
+      const ip2 = req.headers.get("CF-Connecting-IP") || "unknown";
+      try { const r2 = await bind.limit({ key: ip2 }); if (r2 && r2.success === false) rl = { ok: false, retry: 60 }; } catch (_) {}
+    }
+  }
+  if (rl.ok && bName === "heavy") {
+    const ip = req.headers.get("CF-Connecting-IP") || "unknown";
+    const wkey = "rlh:" + ip + ":" + Math.floor(Date.now() / 60000);
+    const n = Number((await env.QA_DATA.get(wkey)) || "0") + 1;
+    if (n > 6) rl = { ok: false, retry: 60 };
+    else await env.QA_DATA.put(wkey, String(n), { expirationTtl: 120 });
+  }
+  if (!rl.ok) return new Response(JSON.stringify({ error: "rate_limited", retry_after: rl.retry }), { status: 429, headers: { "Content-Type": "application/json; charset=utf-8", "Retry-After": String(rl.retry), "Cache-Control": "no-store" } });
 
   if (p === "/api/me") return J({ authed: await authed(req, env) });
 
