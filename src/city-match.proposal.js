@@ -59,9 +59,14 @@ export function matchCity(text, cities) {
   const uniq = new Map();
   for (const h of hits) if (!uniq.has(h.city)) uniq.set(h.city, h);
   if (!uniq.size) return null;
-  const ranked = [...uniq.values()].sort((a, b) => a.dist - b.dist || a.city.length - b.city.length);
+  const cp = (x, y) => { let i = 0; while (i < x.length && i < y.length && x[i] === y[i]) i++; return i; };
+  const cand = tried.size ? [...tried][0] : "";
+  const sk = skeleton(cand);
+  const ranked = [...uniq.values()]
+    .map((h) => ({ ...h, pre: cp(sk, skeleton(h.city)) }))
+    .sort((a, b) => a.dist - b.dist || b.pre - a.pre || a.city.length - b.city.length);
   const best = ranked[0];
-  const tie = ranked.filter((h) => h.dist === best.dist);
+  const tie = ranked.filter((h) => h.dist === best.dist && h.pre === best.pre);
   if (tie.length > 1) return { ambiguous: tie.map((h) => h.city), method: "phonetic" };
   return best;
 }
