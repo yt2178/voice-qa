@@ -164,6 +164,7 @@ async function captureTurns(env, items, budget, force) {
         const b = await ymBin(env, qPath);
         if (b) {
           await env.QA_DATA.put(AUD(cid, t.seq, "q"), b);
+          await env.QA_DATA.put(AUDOK(cid, t.seq, "q"), "1", { expirationTtl: 2592000 });
           saved++; left--;
           const tx = await transcribeBuf(env, b);
           if (tx) { await env.QA_DATA.put(TRK(cid, t.seq, "q"), tx); transcribed++; }
@@ -174,6 +175,7 @@ async function captureTurns(env, items, budget, force) {
         const b = await ymBin(env, aPath);
         if (b) {
           await env.QA_DATA.put(AUD(cid, t.seq, "a"), b);
+          await env.QA_DATA.put(AUDOK(cid, t.seq, "a"), "1", { expirationTtl: 2592000 });
           saved++; left--;
           const tx = await transcribeBuf(env, b);
           if (tx) { await env.QA_DATA.put(TRK(cid, t.seq, "a"), tx); transcribed++; }
@@ -204,6 +206,9 @@ async function fillAnswerPaths(env, items) {
 }
 
 async function turnState(env, cid, seq) {
+  let st = null;
+  try { st = JSON.parse((await env.QA_DATA.get("tstate:" + cid)) || "null"); } catch (_) {}
+  if (st && st[seq]) return { q: st[seq].q || "pending", a: st[seq].a || "pending" };
   const q = await env.QA_DATA.get(AUDOK(cid, seq, "q"));
   const a = await env.QA_DATA.get(AUDOK(cid, seq, "a"));
   return { q: q === "1" ? "saved" : q === "0" ? "failed" : "pending", a: a === "1" ? "saved" : a === "0" ? "failed" : "pending" };
@@ -421,9 +426,10 @@ function summarize(it, prev) {
   };
 }
 
-function buildAutoIssues(sum) {
+function buildAutoIssues(sum, startAt) {
   const groups = {};
-  for (const c of sum) {
+  const scoped = startAt ? sum.filter((c) => String(c.start_at || "") >= startAt) : sum;
+  for (const c of scoped) {
     for (const f of c.flags || []) {
       if (f === "no_rating") continue;
       (groups[f] = groups[f] || []).push(c);
@@ -460,7 +466,7 @@ async function rebuildSummary(env) {
   }
   sum.sort((a, b) => (a.start_at < b.start_at ? 1 : -1));
   await saveSummary(env, sum);
-  await env.QA_DATA.put("issues:auto", JSON.stringify(buildAutoIssues(sum)));
+  await env.QA_DATA.put("issues:auto", JSON.stringify(buildAutoIssues(sum, await getStart(env))));
   return sum;
 }
 
@@ -509,7 +515,7 @@ async function upsertCalls(env, items) {
     for (const it of changed) map.set(it.call.call_id, summarize(it, map.get(it.call.call_id)));
     const out = [...map.values()].sort((a, b) => (a.start_at < b.start_at ? 1 : -1));
     await saveSummary(env, out);
-    await env.QA_DATA.put("issues:auto", JSON.stringify(buildAutoIssues(out)));
+    await env.QA_DATA.put("issues:auto", JSON.stringify(buildAutoIssues(out, await getStart(env))));
   }
   return { added, turnsAdded };
 }
@@ -647,7 +653,7 @@ async function saveRating(env, b) {
     else if (sum[i].avg_rating < 2.5) sum[i].flags.push("low_rating");
     sum[i].suspicion = sum[i].flags.reduce((s, f) => s + ((FLAGS[f] || {}).w || 1), 0);
     await saveSummary(env, sum);
-    await env.QA_DATA.put("issues:auto", JSON.stringify(buildAutoIssues(sum)));
+    await env.QA_DATA.put("issues:auto", JSON.stringify(buildAutoIssues(sum, await getStart(env))));
   }
   return true;
 }
@@ -818,7 +824,9 @@ async function issueDetail(env, id) {
   const manualIssue = manual.find((m) => m.id === id);
   const issue = autoIssue ? { ...autoIssue, id: "auto_" + autoIssue.signature, manual: false } : manualIssue;
   if (!issue) return null;
-  const sum = await loadSummary(env);
+  const startAt = await getStart(env);
+  const allSum = await loadSummary(env);
+  const sum = startAt ? allSum.filter((c) => String(c.start_at || "") >= startAt) : allSum;
   let calls = [];
   if (autoIssue) calls = sum.filter((c) => (c.flags || []).includes(autoIssue.signature)).slice(0, 40);
   else if (manualIssue && manualIssue.call_ids.length) calls = sum.filter((c) => manualIssue.call_ids.includes(c.call_id));
@@ -857,7 +865,7 @@ async function handleHangup(req, env, url) {
   }
   const dupKey = "hangup:dup:" + callId;
   if (await env.QA_DATA.get(dupKey)) {
-    await logEvent(env, "info", "hangup_duplicate", { call_id: callId.slice(0, 12) });
+    await logEvent(env, "info", "hangup_duplicate", { call_id: callId });
     return J({ ok: true, duplicate: true });
   }
   await env.QA_DATA.put(dupKey, receivedAt, { expirationTtl: 604800 });
@@ -867,7 +875,7 @@ async function handleHangup(req, env, url) {
   if (hasDB(env)) {
     try { await env.DB.prepare("INSERT OR IGNORE INTO hangup_events (call_id, received_at, source_ip, payload, signature_ok, processed) VALUES (?,?,?,?,1,0)").bind(callId, receivedAt, ip, raw.slice(0, 2000)).run(); } catch (_) {}
   }
-  await logEvent(env, "info", "hangup_received", { call_id: callId.slice(0, 12) });
+  await logEvent(env, "info", "hangup_received", { call_id: callId });
   return J({ ok: true, queued: true, call_id: callId });
 }
 
@@ -887,14 +895,14 @@ async function processHangupQueue(env, budget) {
         const cap = await captureTurns(env, [item], 6);
         await env.QA_DATA.delete(k.name);
         done++;
-        await logEvent(env, "info", "hangup_completed", { call_id: callId.slice(0, 12), saved: cap.saved });
+        await logEvent(env, "info", "hangup_completed", { call_id: callId, saved: cap.saved });
       } else {
         const tries = Number((await env.QA_DATA.get("hangup:tries:" + callId)) || "0") + 1;
         await env.QA_DATA.put("hangup:tries:" + callId, String(tries), { expirationTtl: 604800 });
-        if (tries >= 6) { await env.QA_DATA.delete(k.name); await logEvent(env, "warn", "hangup_abandoned", { call_id: callId.slice(0, 12) }); }
+        if (tries >= 6) { await env.QA_DATA.delete(k.name); await logEvent(env, "warn", "hangup_abandoned", { call_id: callId }); }
         else await env.QA_DATA.put(k.name, new Date(Date.now() + tries * 120000).toISOString(), { expirationTtl: 604800 });
       }
-    } catch (e) { await logEvent(env, "error", "hangup_process_failed", { call_id: callId.slice(0, 12), err: String(e.message || e).slice(0, 60) }); }
+    } catch (e) { await logEvent(env, "error", "hangup_process_failed", { call_id: callId, err: String(e.message || e).slice(0, 60) }); }
   }
   return { done };
 }
