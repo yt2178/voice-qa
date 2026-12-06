@@ -835,8 +835,10 @@ async function handleHangup(req, env, url) {
   const raw = await req.text();
   const sig = (req.headers.get("X-Yemot-Signature") || "").trim().toLowerCase();
   if (!secret) return J({ ok: false, error: "not_configured" }, 503);
+  const qtoken = String(url.searchParams.get("token") || "").trim();
+  const tokenOk = qtoken.length > 0 && qtoken === secret;
   const want = await hmac(secret, raw);
-  if (!sig || sig !== want) {
+  if (!tokenOk && (!sig || sig !== want)) {
     await logEvent(env, "warn", "hangup_bad_signature", { ip: req.headers.get("CF-Connecting-IP") || "" });
     return J({ ok: false, error: "bad_signature" }, 401);
   }
@@ -970,7 +972,7 @@ async function handleApi(req, env, url) {
   }
 
   if (p === "/api/hangup") {
-    if (req.method !== "POST") return J({ ok: false, error: "method" }, 405);
+    if (req.method !== "POST" && req.method !== "GET") return J({ ok: false, error: "method" }, 405);
     return handleHangup(req, env, url);
   }
 

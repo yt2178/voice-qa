@@ -9,7 +9,7 @@ enabled = true
 binding = "AI"
 
 [triggers]
-crons = ["* * * * *"]
+crons = ["*/5 * * * *"]
 
 [[kv_namespaces]]
 binding = "QA_DATA"
