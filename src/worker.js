@@ -543,9 +543,11 @@ async function runSync(env, months) {
       }
     } catch (e) { errors.push("month:" + ym + ":" + String(e.message || e).slice(0, 40)); }
   }
+  let hq = null;
+  try { hq = await processHangupQueue(env, 5); } catch (_) {}
   const job = { started_at: started, finished_at: new Date().toISOString(), status: errors.length ? "partial" : "ok", months_scanned: months.join(","), calls_new: added, turns_new: turnsAdded, errors: errors.slice(0, 4).join(" | ") };
   if (added > 0 || turnsAdded > 0 || errors.length) await saveJob(env, job);
-  return { ok: true, ...job, capture: capStat };
+  return { ok: true, ...job, capture: capStat, hangup_queue: hq };
 }
 async function saveJob(env, job) {
   if (hasDB(env)) {
@@ -826,6 +828,75 @@ async function issueDetail(env, id) {
 }
 
 
+
+/* ---------- Yemot hangup webhook (api_hangup_link) ---------- */
+async function handleHangup(req, env, url) {
+  const secret = env.HANGUP_SECRET || "";
+  const raw = await req.text();
+  const sig = (req.headers.get("X-Yemot-Signature") || "").trim().toLowerCase();
+  if (!secret) return J({ ok: false, error: "not_configured" }, 503);
+  const want = await hmac(secret, raw);
+  if (!sig || sig !== want) {
+    await logEvent(env, "warn", "hangup_bad_signature", { ip: req.headers.get("CF-Connecting-IP") || "" });
+    return J({ ok: false, error: "bad_signature" }, 401);
+  }
+  let body = {};
+  try { body = JSON.parse(raw || "{}"); } catch (_) { body = {}; }
+  const q = (k) => String((body && body[k]) || url.searchParams.get(k) || "").trim();
+  const callId = q("call_id") || q("CallId") || q("ApiCallId") || q("callId");
+  const phone = q("phone") || q("ApiPhone") || q("Phone");
+  const endedAt = q("ended_at") || q("end_time") || new Date().toISOString();
+  const receivedAt = new Date().toISOString();
+  const ip = req.headers.get("CF-Connecting-IP") || "";
+  if (!callId) {
+    await env.QA_DATA.put("hangup:orphan:" + receivedAt, JSON.stringify({ raw: raw.slice(0, 800), ip, receivedAt }), { expirationTtl: 604800 });
+    await logEvent(env, "warn", "hangup_missing_call_id", { ip });
+    return J({ ok: true, stored: "orphan" });
+  }
+  const dupKey = "hangup:dup:" + callId;
+  if (await env.QA_DATA.get(dupKey)) {
+    await logEvent(env, "info", "hangup_duplicate", { call_id: callId.slice(0, 12) });
+    return J({ ok: true, duplicate: true });
+  }
+  await env.QA_DATA.put(dupKey, receivedAt, { expirationTtl: 604800 });
+  const evt = { call_id: callId, phone: phone ? String(phone).slice(0, 20) : "", ended_at: endedAt, received_at: receivedAt, source_ip: ip, payload: body };
+  await env.QA_DATA.put("hangup:evt:" + callId, JSON.stringify(evt), { expirationTtl: 2592000 });
+  await env.QA_DATA.put("hangup:queue:" + callId, receivedAt, { expirationTtl: 604800 });
+  if (hasDB(env)) {
+    try { await env.DB.prepare("INSERT OR IGNORE INTO hangup_events (call_id, received_at, source_ip, payload, signature_ok, processed) VALUES (?,?,?,?,1,0)").bind(callId, receivedAt, ip, raw.slice(0, 2000)).run(); } catch (_) {}
+  }
+  await logEvent(env, "info", "hangup_received", { call_id: callId.slice(0, 12) });
+  return J({ ok: true, queued: true, call_id: callId });
+}
+
+async function processHangupQueue(env, budget) {
+  let done = 0;
+  const list = await env.QA_DATA.list({ prefix: "hangup:queue:", limit: budget || 5 });
+  if (!list.keys || !list.keys.length) return { done };
+  const ym = new Date().toISOString().slice(0, 7);
+  let built = null;
+  for (const k of list.keys) {
+    const callId = k.name.slice("hangup:queue:".length);
+    try {
+      if (!built) built = await buildMonth(env, ym, []);
+      const item = built.find((x) => x.call.call_id === callId);
+      if (item) {
+        await upsertCalls(env, [item]);
+        const cap = await captureTurns(env, [item], 6);
+        await env.QA_DATA.delete(k.name);
+        done++;
+        await logEvent(env, "info", "hangup_completed", { call_id: callId.slice(0, 12), saved: cap.saved });
+      } else {
+        const tries = Number((await env.QA_DATA.get("hangup:tries:" + callId)) || "0") + 1;
+        await env.QA_DATA.put("hangup:tries:" + callId, String(tries), { expirationTtl: 604800 });
+        if (tries >= 6) { await env.QA_DATA.delete(k.name); await logEvent(env, "warn", "hangup_abandoned", { call_id: callId.slice(0, 12) }); }
+        else await env.QA_DATA.put(k.name, new Date(Date.now() + tries * 120000).toISOString(), { expirationTtl: 604800 });
+      }
+    } catch (e) { await logEvent(env, "error", "hangup_process_failed", { call_id: callId.slice(0, 12), err: String(e.message || e).slice(0, 60) }); }
+  }
+  return { done };
+}
+
 /* ---------- Rate limiting (in-memory per isolate, zero KV writes) ---------- */
 const RL = new Map();
 function rlHit(req, bucket, limit, windowMs) {
@@ -896,6 +967,11 @@ async function handleApi(req, env, url) {
   if (p === "/sync") {
     if (!env.SYNC_KEY || (url.searchParams.get("key") || "") !== env.SYNC_KEY) return J({ error: "forbidden" }, 403);
     return J(await runSync(env, monthsToScan(url.searchParams.get("full") === "1")));
+  }
+
+  if (p === "/api/hangup") {
+    if (req.method !== "POST") return J({ ok: false, error: "method" }, 405);
+    return handleHangup(req, env, url);
   }
 
   // כל שאר נקודות הקצה דורשות התחברות
