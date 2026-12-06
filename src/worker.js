@@ -337,6 +337,24 @@ async function buildMonth(env, ym, errors) {
     turns.length = 0;
     turns.push(...realTurns);
 
+    // קלט שנקטע: התור האחרון בלי תשובה, לא נשלח לקריאת API, והשיחה הסתיימה מיד אחריו
+    const lastExitMs = Math.max(...c.entries.map((e) => new Date(e.exit || e.enter).getTime()));
+    const interrupted = [];
+    const keptTurns = [];
+    for (const t of turns) {
+      const exitMs = new Date(t.exit_at || t.enter_at).getTime();
+      const apiAfter = apis.some((a) => new Date(a.at).getTime() > exitMs + 1000);
+      const isLast = Math.abs(lastExitMs - exitMs) < 3000;
+      if (!t.answer_path && !apiAfter && isLast) {
+        interrupted.push({ kind: "interrupted_input", at: t.exit_at || t.enter_at, audio_path: t.question_path || null, reason: "hangup_during_recording" });
+        continue;
+      }
+      keptTurns.push(t);
+    }
+    keptTurns.forEach((t, i) => { t.seq = i + 1; });
+    turns.length = 0; turns.push(...keptTurns);
+    for (const ev of interrupted) sysEvents.push(ev);
+
     // תשובות שלא שויכו לאף שאלה — הודעות מערכת (פתיח/ביקשו שוב וכו')
     const firstExit = c.entries.length ? new Date(c.entries[0].exit || c.entries[0].enter).getTime() : 0;
     for (const a of apis) {
@@ -598,6 +616,17 @@ async function listCalls(env, f) {
   const off = Math.max(0, parseInt(f.offset || "0", 10) || 0);
   const lim = Math.min(200, Math.max(1, parseInt(f.limit || "25", 10) || 25));
   return { calls: out.slice(off, off + lim), total, offset: off, limit: lim };
+}
+
+async function asrOf(env, cid, seq) {
+  try {
+    const [raw, fixed] = await Promise.all([
+      env.QA_DATA.get("asr:" + cid + ":" + seq + ":raw"),
+      env.QA_DATA.get("asr:" + cid + ":" + seq + ":fixed"),
+    ]);
+    if (!raw && !fixed) return null;
+    return { raw: raw || "", fixed: fixed || raw || "", corrected: !!(raw && fixed && raw !== fixed) };
+  } catch (_) { return null; }
 }
 
 async function getCall(env, id) {
@@ -1030,6 +1059,7 @@ async function handleApi(req, env, url) {
   if (p.startsWith("/api/calls/")) {
     const id = decodeURIComponent(p.slice("/api/calls/".length));
     const d = await getCall(env, id);
+    if (d && d.turns) for (const t of d.turns) t.asr = await asrOf(env, id, t.seq);
     if (!d) return J({ error: "not_found" }, 404);
     return J({ ...d, call: { ...d.call, phone: maskPhone(d.call.phone) } });
   }

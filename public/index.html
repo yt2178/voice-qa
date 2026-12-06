@@ -332,11 +332,16 @@ async function renderCall(id){
         </div>
         <p class="muted" style="margin:6px 0 0;font-size:12px">${dt(t.enter_at)} · משך ${dur(t.duration_sec)} · תגובת API: ${sec(t.response_sec)}</p>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:10px" class="grid2">
-          <div><div class="muted" style="font-size:12px;font-weight:600;margin-bottom:4px">מה העוזר שמע · תמלול בדיעבד ${stPill(t.q_state)}</div>
+          <div><div class="muted" style="font-size:12px;font-weight:600;margin-bottom:4px">מה העוזר שמע · תמלול בדיעבד (QA) ${stPill(t.q_state)}</div>
             <p style="margin:0 0 8px;font-size:14px">${t.question_transcript?esc(t.question_transcript):'<span class="muted">'+(t.q_state==='saved'?'ממתין לתמלול':'תמלול טרם נקלט')+'</span>'}</p>
+            ${t.asr?`<div class="cardx" style="padding:8px 10px;margin:0 0 8px;background:#f7f7f2">
+              <div class="muted" style="font-size:11px;font-weight:700">תמלול מקורי מהקו (STT בזמן השיחה)</div>
+              <div style="font-size:13px">${esc(t.asr.raw)||'<span class="muted">ריק</span>'}</div>
+              ${t.asr.corrected?`<div class="muted" style="font-size:11px;font-weight:700;margin-top:6px">אחרי תיקון אוטומטי</div><div style="font-size:13px">${esc(t.asr.fixed)}</div>`:''}
+            </div>`:''}
             ${t.q_state==='saved'?`<audio controls preload="none" src="/audio?k=${encodeURIComponent('audio:'+c.call_id+':'+t.seq+':q')}"></audio>`:(t.q_state==='failed'?'<span class="pill pill-red">הקלטה לא נשמרה</span>':'<span class="pill pill-muted">ממתין לקליטה</span>')}
           </div>
-          <div><div class="muted" style="font-size:12px;font-weight:600;margin-bottom:4px">מה העוזר ענה · תמלול בדיעבד ${stPill(t.a_state)}</div>
+          <div><div class="muted" style="font-size:12px;font-weight:600;margin-bottom:4px">מה העוזר ענה · תמלול בדיעבד (QA) ${stPill(t.a_state)}</div>
             <p style="margin:0 0 8px;font-size:14px">${t.answer_transcript?esc(t.answer_transcript):'<span class="muted">'+(t.a_state==='saved'?'ממתין לתמלול':(t.answer_path?'התשובה טרם נשמרה':'אין נתיב תשובה'))+'</span>'}</p>
             ${t.a_state==='saved'?`<audio controls preload="none" src="/audio?k=${encodeURIComponent('audio:'+c.call_id+':'+t.seq+':a')}"></audio>`:(t.a_state==='failed'?'<span class="pill pill-red">קובץ התשובה נמחק בימות</span>':'<span class="pill pill-muted">ממתין לשמירה</span>')}
           </div>
