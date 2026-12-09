@@ -911,58 +911,147 @@ async function impContext(env, fb) {
     system_events: (d.system || []).map((e) => e.kind).slice(0, 6),
   };
 }
+const IMP_CATS = ["asr_transcription","entity_extraction","language_understanding","tool_logic","api_failure","date_calculation","prompt_instruction","technical","data_quality"];
+
+function impOneSys() {
+  return [
+    "אתה מנתח תקלות של עוזר קולי בעברית. קיבלת משוב אחד בלבד על תור אחד בשיחה. נתח רק אותו, בלי להשוות למשובים אחרים.",
+    "החזר JSON בלבד, בלי טקסט נוסף, במבנה:",
+    '{"category":"asr_transcription|entity_extraction|language_understanding|tool_logic|api_failure|date_calculation|prompt_instruction|technical|data_quality",',
+    '"merge_key":"מזהה קצר באנגלית של המנגנון המדויק, למשל city_not_recognized או chanukah_candle_count",',
+    '"what_went_wrong":"מה היה שגוי בתשובה, במשפט אחד",',
+    '"evidence":["עובדות שמופיעות בהקשר בלבד"],',
+    '"hypothesis":["מה שעדיין השערה ולא הוכח"],',
+    '"confidence":"high|medium|low",',
+    '"component_to_inspect":"הרכיב שצריך לבדוק, או null",',
+    '"files":[],"proposed_change":"...","verification_steps":["..."]}',
+    "כללי סיווג מחייבים:",
+    "1. אל תסיק שהבעיה בתמלול רק מפני שהתשובה שגויה. אם התמלול נראה תקין והתשובה שגויה, הקטגוריה אינה asr_transcription.",
+    "2. אם התמלול משובש והתשובה נגזרה מהתמלול המשובש, זו asr_transcription.",
+    "3. אם השאלה הובנה אבל ישות כמו עיר, שם או מספר לא זוהתה או זוהתה שגוי, זו entity_extraction.",
+    "4. תשובה ריקה, חריגת זמן או כשל בקריאה חיצונית הם api_failure או technical, לא asr_transcription.",
+    "5. חישוב תאריך, נר חנוכה, שעה או תוצאה מספרית שגוי הוא date_calculation.",
+    "6. התנהגות שנגרמה מהוראת פרומפט היא prompt_instruction.",
+    "7. evidence חייב להיות עובדה מתוך ההקשר. כל מסקנה שלא הוכחה שייכת ל-hypothesis.",
+    "8. files רק אם זוהה בוודאות קובץ; אחרת מערך ריק ואת הרכיב לבדיקה שים ב-component_to_inspect.",
+    "9. אם אין ראיה מספקת: confidence=low ו-proposed_change=\"נדרשת בדיקה\".",
+  ].join("\n");
+}
+
+async function impAnalyzeOne(env, groq, ctx) {
+  let r = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    r = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "POST",
+      headers: { "Authorization": "Bearer " + groq, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "qwen/qwen3.8-27b", temperature: 0, max_tokens: 700,
+        messages: [{ role: "system", content: impOneSys() }, { role: "user", content: "משוב בודד לניתוח:\n" + JSON.stringify(ctx) }],
+      }),
+    });
+    if (r.ok) break;
+    if (r.status !== 429 && r.status < 500) break;
+    const ra = Number(r.headers.get("retry-after") || 0);
+    const waitMs = ra > 0 ? Math.min(ra * 1000, 12000) : 3000 * (attempt + 1);
+    await new Promise((res) => setTimeout(res, waitMs));
+  }
+  if (!r || !r.ok) throw new Error("groq_" + (r ? r.status : "net"));
+  const j = await r.json();
+  const out = (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || "";
+  const m = out.match(/\{[\s\S]*\}/);
+  const parsed = JSON.parse(m ? m[0] : out);
+  if (!parsed || !parsed.category) throw new Error("bad_ai_json");
+  return parsed;
+}
+
 async function impAnalyze(env, opts) {
   const groq = env.GROQ_KEY || "";
   if (!groq) return { ok: false, error: "ai_not_configured" };
   const items = await impGet(env, IMP.items, []);
-  const pending = items.filter((x) => x.status === "pending" || x.status === "failed").slice(0, 8);
+  const pending = items.filter((x) => x.status === "pending" || x.status === "failed").slice(0, 5);
   if (!pending.length) return { ok: true, analyzed: 0, remaining: 0, message: "אין משובים ממתינים" };
-  const ctxs = [];
-  for (const fb of pending) ctxs.push(await impContext(env, fb));
-  const sys = 'אתה מהנדס תוכנה בכיר שמנתח תקלות של עוזר קולי בעברית. תקבל משוב של בעל המערכת על תור בשיחה, יחד עם הקשר. החזר JSON בלבד, בלי טקסט נוסף, במבנה: {"issues":[{"title":"...","category":"model|prompt|logic|api|transcription|technical|data","root_cause":"...","evidence":"...","confidence":"high|medium|low","proposed_change":"תיאור קונקרטי של השינוי","files":["..."],"verification_steps":["..."]}],"map":{"<call_id>:<turn_seq>":0}}. אם אין מספיק ראיות, קבע confidence=low ו-proposed_change="נדרשת בדיקה". אל תמציא קוד שלא ראית. אל תכלול סודות.';
-  const user = "משובים לניתוח:\n" + JSON.stringify(ctxs) + "\n\nאחד או יותר מהמשובים מצביעים על בעיה. אחד אותם לתקלות לפי סיבת שורש משותפת.";
-  let out = "";
-  try {
-    const r = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-      method: "POST",
-      headers: { "Authorization": "Bearer " + groq, "Content-Type": "application/json" },
-      body: JSON.stringify({ model: "qwen/qwen3.8-27b", temperature: 0, max_tokens: 1200, messages: [{ role: "system", content: sys }, { role: "user", content: user }] }),
-    });
-    if (!r.ok) throw new Error("groq_" + r.status);
-    const j = await r.json();
-    out = (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || "";
-  } catch (e) {
-    for (const fb of pending) { fb.status = "failed"; fb.error = String(e.message || e).slice(0, 80); }
-    await impPut(env, IMP.items, items);
-    return { ok: false, error: "ai_call_failed", analyzed: 0 };
-  }
-  let parsed = null;
-  try { const m = out.match(/\{[\s\S]*\}/); parsed = JSON.parse(m ? m[0] : out); } catch (_) { parsed = null; }
-  if (!parsed || !Array.isArray(parsed.issues)) {
-    for (const fb of pending) { fb.status = "failed"; fb.error = "bad_ai_json"; }
-    await impPut(env, IMP.items, items);
-    return { ok: false, error: "bad_ai_json", analyzed: 0 };
-  }
   const analysisId = "an_" + Date.now().toString(36);
+  const done = [], failed = [];
+  for (const fb of pending) {
+    let ctx;
+    try { ctx = await impContext(env, fb); } catch (e) { ctx = { missing: true, call_id: fb.call_id }; }
+    try {
+      const a = await impAnalyzeOne(env, groq, ctx);
+      fb.status = "analyzed";
+      fb.error = null;
+      fb.analysis_id = analysisId;
+      fb.analysis = {
+        category: IMP_CATS.includes(a.category) ? a.category : "language_understanding",
+        merge_key: impTrim(a.merge_key || "general", 40).replace(/[^a-zA-Z0-9_]/g, "") || "general",
+        what_went_wrong: impTrim(a.what_went_wrong, 300),
+        evidence: Array.isArray(a.evidence) ? a.evidence.slice(0, 6).map((x) => impTrim(x, 240)) : [],
+        hypothesis: Array.isArray(a.hypothesis) ? a.hypothesis.slice(0, 6).map((x) => impTrim(x, 240)) : [],
+        confidence: a.confidence || "low",
+        component_to_inspect: a.component_to_inspect ? impTrim(a.component_to_inspect, 160) : null,
+        files: Array.isArray(a.files) ? a.files.slice(0, 5).map((x) => impTrim(x, 120)) : [],
+        proposed_change: impTrim(a.proposed_change, 700),
+        verification_steps: Array.isArray(a.verification_steps) ? a.verification_steps.slice(0, 6).map((x) => impTrim(x, 240)) : [],
+      };
+      fb.version_analyzed = fb.version || 1;
+      done.push(fb);
+    } catch (e) {
+      fb.status = "failed";
+      fb.error = String(e.message || e).slice(0, 80);
+      failed.push(fb.id);
+    }
+    await impPut(env, IMP.items, items);
+    await new Promise((res) => setTimeout(res, 1500));
+  }
+  if (!done.length) return { ok: false, error: "ai_call_failed", analyzed: 0, failed: failed.length, remaining: items.filter((x) => x.status === "pending").length };
+
+  const groups = new Map();
+  for (const fb of done) {
+    const a = fb.analysis;
+    const key = a.category + "|" + a.merge_key;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(fb);
+  }
   const props = await impGet(env, IMP.props, []);
   const issues = await impGet(env, IMP.issues, []);
   const created = [];
-  parsed.issues.forEach((it, idx) => {
-    const related = pending.filter((fb) => Number((parsed.map || {})[fb.call_id + ":" + fb.turn_seq]) === idx).map((fb) => fb.id);
-    const pid = "pr_" + analysisId + "_" + idx;
-    const prop = { id: pid, analysis_id: analysisId, title: impTrim(it.title, 160), category: it.category || "logic", root_cause: impTrim(it.root_cause, 700), evidence: impTrim(it.evidence, 700), confidence: it.confidence || "low", proposed_change: impTrim(it.proposed_change, 900), files: Array.isArray(it.files) ? it.files.slice(0, 6) : [], verification_steps: Array.isArray(it.verification_steps) ? it.verification_steps.slice(0, 6) : [], feedback_ids: related, status: "proposed", at: new Date().toISOString() };
+  let gi = 0;
+  for (const [key, fbs] of groups) {
+    const lead = fbs[0].analysis;
+    const pid = "pr_" + analysisId + "_" + (gi++);
+    const merged = fbs.length > 1;
+    const prop = {
+      id: pid, analysis_id: analysisId, category: lead.category, merge_key: lead.merge_key,
+      title: impTrim((merged ? "תקלה חוזרת: " : "") + (lead.what_went_wrong || lead.category), 160),
+      what_went_wrong: lead.what_went_wrong,
+      root_cause: impTrim(lead.evidence[0] || lead.what_went_wrong, 400),
+      evidence: lead.evidence, hypothesis: lead.hypothesis,
+      component_to_inspect: lead.component_to_inspect, files: lead.files,
+      proposed_change: lead.proposed_change, verification_steps: lead.verification_steps,
+      confidence: fbs.every((f) => f.analysis.confidence === "high") ? "high" : (fbs.some((f) => f.analysis.confidence === "low") ? "low" : "medium"),
+      feedback_ids: fbs.map((f) => f.id),
+      merged_count: fbs.length,
+      merge_basis: merged ? "אותה קטגוריה ואותו מנגנון: " + lead.category + "/" + lead.merge_key : null,
+      status: "proposed", at: new Date().toISOString(),
+    };
     props.unshift(prop); created.push(prop);
-    issues.unshift({ id: pid, title: prop.title, category: prop.category, count: related.length, confidence: prop.confidence, status: "proposed", at: prop.at });
-  });
+    issues.unshift({ id: pid, title: prop.title, category: prop.category, count: fbs.length, confidence: prop.confidence, status: "proposed", at: prop.at });
+  }
+  const touched = new Set(done.map((f) => f.id));
+  for (const p of props) {
+    if (p.status === "proposed" && p.analysis_id !== analysisId && (p.feedback_ids || []).some((id) => touched.has(id))) p.status = "superseded";
+  }
   await impPut(env, IMP.props, props.slice(0, 80));
   await impPut(env, IMP.issues, issues.slice(0, 80));
-  for (const fb of pending) { fb.status = "analyzed"; fb.analysis_id = analysisId; fb.error = null; }
-  await impPut(env, IMP.items, items);
   const log = await impGet(env, IMP.log, []);
-  log.unshift({ at: new Date().toISOString(), analysis_id: analysisId, feedback: pending.length, issues: created.length, model: "qwen/qwen3.8-27b" });
+  log.unshift({ at: new Date().toISOString(), analysis_id: analysisId, feedback: done.length, failed: failed.length, issues: created.length, model: "qwen/qwen3.8-27b" });
   await impPut(env, IMP.log, log.slice(0, 50));
-  return { ok: true, analyzed: pending.length, issues: created.length, analysis_id: analysisId, remaining: items.filter((x) => x.status === "pending").length, proposals: created.map((c) => ({ id: c.id, title: c.title, confidence: c.confidence })) };
+  return {
+    ok: true, analyzed: done.length, failed: failed.length, issues: created.length, analysis_id: analysisId,
+    remaining: items.filter((x) => x.status === "pending").length,
+    proposals: created.map((c) => ({ id: c.id, title: c.title, category: c.category, merged: c.merged_count, confidence: c.confidence })),
+  };
 }
+
 /* ---------- Yemot hangup webhook (api_hangup_link) ---------- */
 async function handleHangup(req, env, url) {
   const secret = env.HANGUP_SECRET || "";
