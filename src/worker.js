@@ -214,6 +214,25 @@ async function turnState(env, cid, seq) {
   return { q: q === "1" ? "saved" : q === "0" ? "failed" : "pending", a: a === "1" ? "saved" : a === "0" ? "failed" : "pending" };
 }
 
+const IMP = { pending: "imp:pending", items: "imp:items", issues: "imp:issues", props: "imp:props", log: "imp:log" };
+const IMP_MAX_ITEMS = 120;
+async function impGet(env, key, dflt) {
+  try { const v = await env.QA_DATA.get(key); return v ? JSON.parse(v) : dflt; } catch (_) { return dflt; }
+}
+async function impPut(env, key, val) { try { await env.QA_DATA.put(key, JSON.stringify(val)); } catch (_) {} }
+async function queueFeedback(env, callId, turnSeq, score, note) {
+  try {
+    const items = await impGet(env, IMP.items, []);
+    const id = callId + ":" + turnSeq;
+    const prev = items.find((x) => x.id === id);
+    const version = prev ? (prev.version || 1) + 1 : 1;
+    const rec = { id, call_id: callId, turn_seq: turnSeq, score, note: String(note || "").slice(0, 800), at: new Date().toISOString(), version, status: "pending", analysis_id: null };
+    const rest = items.filter((x) => x.id !== id);
+    rest.unshift(rec);
+    await impPut(env, IMP.items, rest.slice(0, IMP_MAX_ITEMS));
+    return rec;
+  } catch (_) { return null; }
+}
 const K = { idx: "calls:index", call: (id) => "call:" + id, ratings: (id) => "ratings:" + id, issues: "issues:list", fixes: "fixes:list", jobs: "sync:jobs" };
 let TOKEN = "", TOKEN_AT = 0;
 
@@ -671,6 +690,7 @@ async function saveRating(env, b) {
   rt.forEach((r) => { if (r.turn_seq === b.turn_seq && !r.superseded) r.superseded = 1; });
   rt.push({ turn_seq: Number(b.turn_seq), score, note: b.note || "", rated_at: at, superseded: 0 });
   await env.QA_DATA.put(K.ratings(b.call_id), JSON.stringify(rt));
+  try { await queueFeedback(env, b.call_id, b.turn_seq, score, b.note); } catch (_) {}
   const live = rt.filter((r) => !r.superseded);
   const sum = await loadSummary(env, true);
   const i = sum.findIndex((x) => x.call_id === b.call_id);
@@ -866,6 +886,83 @@ async function issueDetail(env, id) {
 
 
 
+
+/* ---------- מרכז שיפור: בניית הקשר וניתוח ---------- */
+function impTrim(x, n) { const t = String(x == null ? "" : x).replace(/[\u0000-\u001f]/g, " ").trim(); return t.length > n ? t.slice(0, n) + "…" : t; }
+async function impContext(env, fb) {
+  const raw = await env.QA_DATA.get(K.call(fb.call_id));
+  const d = raw ? JSON.parse(raw) : null;
+  if (!d) return { missing: true, call_id: fb.call_id };
+  const t = (d.turns || []).find((x) => Number(x.seq) === Number(fb.turn_seq)) || null;
+  const q = t ? (await env.QA_DATA.get(TRK(fb.call_id, t.seq, "q")).catch(() => null)) : null;
+  const a = t ? (await env.QA_DATA.get(TRK(fb.call_id, t.seq, "a")).catch(() => null)) : null;
+  const asr = await impGet(env, "asr:" + fb.call_id + ":" + fb.turn_seq, null).catch(() => null);
+  return {
+    call_id: fb.call_id,
+    turn_seq: fb.turn_seq,
+    score: fb.score,
+    note: fb.note,
+    call_start: d.start_at,
+    turn: t ? { seq: t.seq, enter_at: t.enter_at, exit_at: t.exit_at, question_sec: t.question_sec, response_sec: t.response_sec, question_path: t.question_path, answer_path: t.answer_path } : null,
+    question_text: impTrim(q || (asr && asr.raw) || "", 400),
+    answer_text: impTrim(a || "", 400),
+    asr_raw: asr ? impTrim(asr.raw, 300) : null,
+    asr_corrected: asr ? impTrim(asr.fixed, 300) : null,
+    system_events: (d.system || []).map((e) => e.kind).slice(0, 6),
+  };
+}
+async function impAnalyze(env, opts) {
+  const groq = env.GROQ_KEY || "";
+  if (!groq) return { ok: false, error: "ai_not_configured" };
+  const items = await impGet(env, IMP.items, []);
+  const pending = items.filter((x) => x.status === "pending" || x.status === "failed").slice(0, 8);
+  if (!pending.length) return { ok: true, analyzed: 0, remaining: 0, message: "אין משובים ממתינים" };
+  const ctxs = [];
+  for (const fb of pending) ctxs.push(await impContext(env, fb));
+  const sys = 'אתה מהנדס תוכנה בכיר שמנתח תקלות של עוזר קולי בעברית. תקבל משוב של בעל המערכת על תור בשיחה, יחד עם הקשר. החזר JSON בלבד, בלי טקסט נוסף, במבנה: {"issues":[{"title":"...","category":"model|prompt|logic|api|transcription|technical|data","root_cause":"...","evidence":"...","confidence":"high|medium|low","proposed_change":"תיאור קונקרטי של השינוי","files":["..."],"verification_steps":["..."]}],"map":{"<call_id>:<turn_seq>":0}}. אם אין מספיק ראיות, קבע confidence=low ו-proposed_change="נדרשת בדיקה". אל תמציא קוד שלא ראית. אל תכלול סודות.';
+  const user = "משובים לניתוח:\n" + JSON.stringify(ctxs) + "\n\nאחד או יותר מהמשובים מצביעים על בעיה. אחד אותם לתקלות לפי סיבת שורש משותפת.";
+  let out = "";
+  try {
+    const r = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "POST",
+      headers: { "Authorization": "Bearer " + groq, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "qwen/qwen3.8-27b", temperature: 0, max_tokens: 1200, messages: [{ role: "system", content: sys }, { role: "user", content: user }] }),
+    });
+    if (!r.ok) throw new Error("groq_" + r.status);
+    const j = await r.json();
+    out = (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || "";
+  } catch (e) {
+    for (const fb of pending) { fb.status = "failed"; fb.error = String(e.message || e).slice(0, 80); }
+    await impPut(env, IMP.items, items);
+    return { ok: false, error: "ai_call_failed", analyzed: 0 };
+  }
+  let parsed = null;
+  try { const m = out.match(/\{[\s\S]*\}/); parsed = JSON.parse(m ? m[0] : out); } catch (_) { parsed = null; }
+  if (!parsed || !Array.isArray(parsed.issues)) {
+    for (const fb of pending) { fb.status = "failed"; fb.error = "bad_ai_json"; }
+    await impPut(env, IMP.items, items);
+    return { ok: false, error: "bad_ai_json", analyzed: 0 };
+  }
+  const analysisId = "an_" + Date.now().toString(36);
+  const props = await impGet(env, IMP.props, []);
+  const issues = await impGet(env, IMP.issues, []);
+  const created = [];
+  parsed.issues.forEach((it, idx) => {
+    const related = pending.filter((fb) => Number((parsed.map || {})[fb.call_id + ":" + fb.turn_seq]) === idx).map((fb) => fb.id);
+    const pid = "pr_" + analysisId + "_" + idx;
+    const prop = { id: pid, analysis_id: analysisId, title: impTrim(it.title, 160), category: it.category || "logic", root_cause: impTrim(it.root_cause, 700), evidence: impTrim(it.evidence, 700), confidence: it.confidence || "low", proposed_change: impTrim(it.proposed_change, 900), files: Array.isArray(it.files) ? it.files.slice(0, 6) : [], verification_steps: Array.isArray(it.verification_steps) ? it.verification_steps.slice(0, 6) : [], feedback_ids: related, status: "proposed", at: new Date().toISOString() };
+    props.unshift(prop); created.push(prop);
+    issues.unshift({ id: pid, title: prop.title, category: prop.category, count: related.length, confidence: prop.confidence, status: "proposed", at: prop.at });
+  });
+  await impPut(env, IMP.props, props.slice(0, 80));
+  await impPut(env, IMP.issues, issues.slice(0, 80));
+  for (const fb of pending) { fb.status = "analyzed"; fb.analysis_id = analysisId; fb.error = null; }
+  await impPut(env, IMP.items, items);
+  const log = await impGet(env, IMP.log, []);
+  log.unshift({ at: new Date().toISOString(), analysis_id: analysisId, feedback: pending.length, issues: created.length, model: "qwen/qwen3.8-27b" });
+  await impPut(env, IMP.log, log.slice(0, 50));
+  return { ok: true, analyzed: pending.length, issues: created.length, analysis_id: analysisId, remaining: items.filter((x) => x.status === "pending").length, proposals: created.map((c) => ({ id: c.id, title: c.title, confidence: c.confidence })) };
+}
 /* ---------- Yemot hangup webhook (api_hangup_link) ---------- */
 async function handleHangup(req, env, url) {
   const secret = env.HANGUP_SECRET || "";
@@ -1015,6 +1112,30 @@ async function handleApi(req, env, url) {
 
   // כל שאר נקודות הקצה דורשות התחברות
   if (!(await authed(req, env))) return J({ error: "unauthorized" }, 401);
+
+  if (p === "/api/improve/state") {
+    const items = await impGet(env, IMP.items, []);
+    const props = await impGet(env, IMP.props, []);
+    const log = await impGet(env, IMP.log, []);
+    return J({ ok: true, counts: { pending: items.filter((x) => x.status === "pending").length, failed: items.filter((x) => x.status === "failed").length, analyzed: items.filter((x) => x.status === "analyzed").length, proposals: props.filter((x) => x.status === "proposed").length, approved: props.filter((x) => x.status === "approved").length, rejected: props.filter((x) => x.status === "rejected").length }, pending: items.filter((x) => x.status !== "analyzed").slice(0, 30), analyzed: items.filter((x) => x.status === "analyzed").slice(0, 30), proposals: props, log, ai_ready: !!env.GROQ_KEY });
+  }
+  if (p === "/api/improve/analyze" && req.method === "POST") {
+    const r = await impAnalyze(env, {});
+    return J(r, r.ok ? 200 : 502);
+  }
+  if (p.startsWith("/api/improve/proposal/")) {
+    const parts = p.split("/");
+    const pid = decodeURIComponent(parts[4] || "");
+    const action = parts[5] || "";
+    if (!["approve", "reject"].includes(action)) return J({ error: "bad_action" }, 400);
+    const props = await impGet(env, IMP.props, []);
+    const pr = props.find((x) => x.id === pid);
+    if (!pr) return J({ error: "not_found" }, 404);
+    pr.status = action === "approve" ? "approved" : "rejected";
+    pr.decided_at = new Date().toISOString();
+    await impPut(env, IMP.props, props);
+    return J({ ok: true, id: pid, status: pr.status });
+  }
 
   if (p === "/api/capture") {
     const cid = url.searchParams.get("call_id");

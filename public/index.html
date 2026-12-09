@@ -105,6 +105,7 @@ function shell(active, body){
         <a href="#/fixes" class="${active==='fixes'?'on':''}">תיקונים</a>
         <a href="#/sync" class="${active==='sync'?'on':''}">סנכרון</a>
         <a href="#/monitor" class="${active==='monitor'?'on':''}">ניטור</a>
+        <a href="#/improve" class="${active==='improve'?'on':''}">מרכז שיפור</a>
         <a href="#/export" class="${active==='export'?'on':''}">ייצוא</a>
       </nav>
       <button class="btn" onclick="logout()">יציאה</button>
@@ -112,6 +113,73 @@ function shell(active, body){
   </div>${body}`;
 }
 
+
+async function renderImprove(){
+  const el=document.getElementById('app');
+  el.innerHTML=shell('improve',`<div class="cardx" style="padding:16px"><p class="muted">טוען את מרכז השיפור…</p></div>`);
+  let d;
+  try{ d=await API('/api/improve/state'); }
+  catch(e){
+    el.innerHTML=shell('improve',`<div class="cardx" style="padding:16px"><strong>לא ניתן לטעון את מרכז השיפור</strong><p class="muted" style="margin:6px 0">${esc(String(e.message||e))}</p><button class="btn" onclick="renderImprove()">נסה שוב</button></div>`);
+    return;
+  }
+  const c=d.counts||{};
+  const card=(label,val,color)=>`<div class="cardx" style="padding:12px;min-width:120px"><div class="muted" style="font-size:12px">${label}</div><div style="font-size:22px;font-weight:700;color:${color||'inherit'}">${val}</div></div>`;
+  const fbRow=(f)=>`<tr><td>${dt(f.at)}</td><td>${f.call_id?`<a href="#/call/${encodeURIComponent(f.call_id)}">${esc(f.call_id.slice(0,10))}</a>`:'—'}</td><td>תור ${f.turn_seq}</td><td>${'★'.repeat(Number(f.score)||0)}</td><td class="hide-sm">${esc(f.note||'')}</td><td>${f.status==='analyzed'?'נותח':'ממתין'}</td></tr>`;
+  const prCard=(p)=>`<div class="cardx" style="padding:14px;margin-bottom:10px">
+    <div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;align-items:center">
+      <strong>${esc(p.title)}</strong>
+      <span class="pill ${p.confidence==='high'?'pill-green':p.confidence==='medium'?'pill-amber':'pill-muted'}">ביטחון: ${p.confidence==='high'?'גבוה':p.confidence==='medium'?'בינוני':'נמוך'}</span>
+    </div>
+    <div class="muted" style="font-size:12px;margin:6px 0">קטגוריה: ${esc(p.category)} · ${dt(p.at)} · משובים: ${(p.feedback_ids||[]).length}</div>
+    <div style="font-size:13px;margin:4px 0"><strong>סיבת שורש:</strong> ${esc(p.root_cause)}</div>
+    <div style="font-size:13px;margin:4px 0"><strong>השינוי המוצע:</strong> ${esc(p.proposed_change)}</div>
+    ${(p.files&&p.files.length)?`<div class="muted" style="font-size:12px">קבצים: ${p.files.map(esc).join(', ')}</div>`:''}
+    ${(p.verification_steps&&p.verification_steps.length)?`<div class="muted" style="font-size:12px">בדיקות: ${p.verification_steps.map(esc).join(' · ')}</div>`:''}
+    <div style="margin-top:8px;display:flex;gap:8px;align-items:center">
+      ${p.status==='proposed'?`<button class="btn" onclick="decideProposal('${p.id}','approve')">אשר תיקון</button><button class="btn" style="background:#eee;color:#333" onclick="decideProposal('${p.id}','reject')">דחה</button>`:`<span class="pill ${p.status==='approved'?'pill-green':'pill-muted'}">${p.status==='approved'?'אושר':'נדחה'}</span>`}
+    </div>
+  </div>`;
+  el.innerHTML=shell('improve',`
+    <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px">
+      ${card('ממתינים לניתוח',c.pending||0,'#b45309')}${card('נותחו',c.analyzed||0,'#166534')}${card('הצעות פתוחות',c.proposals||0)}${card('אושרו',c.approved||0)}${card('נדחו',c.rejected||0)}${card('כשלי ניתוח',c.failed||0,'#b91c1c')}
+    </div>
+    <div class="cardx" style="padding:14px;margin-bottom:14px">
+      <div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;align-items:center">
+        <div><strong>ניתוח משובים</strong><div class="muted" style="font-size:12px">מנתח עד 8 משובים בכל קריאה, ומאחד משובים לאותה סיבת שורש לתקלה אחת.</div></div>
+        <div style="display:flex;gap:8px">
+          <button class="btn" onclick="runImprove()">נתח את כל המשובים הממתינים</button>
+          <button class="btn" style="background:#eee;color:#333" onclick="renderImprove()">רענון</button>
+        </div>
+      </div>
+      <div id="imp-msg" class="muted" style="font-size:12px;margin-top:8px">${d.ai_ready?'מנוע הניתוח מחובר':'מנוע הניתוח לא מוגדר בשרת'}</div>
+    </div>
+    <div class="cardx" style="padding:14px;margin-bottom:14px">
+      <strong>משובים ממתינים</strong>
+      ${(d.pending&&d.pending.length)?`<table class="tbl" style="margin-top:8px"><thead><tr><th>מתי</th><th>שיחה</th><th>תור</th><th>דירוג</th><th class="hide-sm">הערה</th><th>מצב</th></tr></thead><tbody>${d.pending.map(fbRow).join('')}</tbody></table>`:'<p class="muted" style="font-size:13px">אין משובים ממתינים.</p>'}
+    </div>
+    <div class="cardx" style="padding:14px;margin-bottom:14px">
+      <strong>הצעות תיקון</strong>
+      ${(d.proposals&&d.proposals.length)?d.proposals.map(prCard).join(''):'<p class="muted" style="font-size:13px">עדיין אין הצעות. דרג תור עם הערה ולחץ על ניתוח.</p>'}
+    </div>
+    <div class="cardx" style="padding:14px">
+      <strong>היסטוריית ניתוחים</strong>
+      ${(d.log&&d.log.length)?`<table class="tbl" style="margin-top:8px"><thead><tr><th>מתי</th><th>משובים</th><th>תקלות</th><th>מודל</th></tr></thead><tbody>${d.log.map(l=>`<tr><td>${dt(l.at)}</td><td>${l.feedback}</td><td>${l.issues}</td><td>${esc(l.model||'')}</td></tr>`).join('')}</tbody></table>`:'<p class="muted" style="font-size:13px">אין היסטוריה עדיין.</p>'}
+    </div>`);
+}
+async function runImprove(){
+  const m=document.getElementById('imp-msg');
+  if(m) m.textContent='מנתח…';
+  try{
+    const r=await API('/api/improve/analyze',{method:'POST'});
+    if(m) m.textContent = r.ok? `נותחו ${r.analyzed} משובים, נוצרו ${r.issues} תקלות. נותרו ${r.remaining}.` : `הניתוח נכשל: ${r.error||'שגיאה'}`;
+    setTimeout(renderImprove,1200);
+  }catch(e){ if(m) m.textContent='הניתוח נכשל: '+String(e.message||e); }
+}
+async function decideProposal(id,action){
+  try{ await API('/api/improve/proposal/'+encodeURIComponent(id)+'/'+action,{method:'POST'}); renderImprove(); }
+  catch(e){ alert('הפעולה נכשלה'); }
+}
 
 async function renderMonitor(){
   const el = document.getElementById('app');
@@ -208,6 +276,7 @@ async function route(){
   if(h.startsWith('/sync')) return renderSync();
   if(h.startsWith('/export')) return renderExport();
   if(h.startsWith('/monitor')) return renderMonitor();
+  if(h.startsWith('/improve')) return renderImprove();
   return renderDash();
 }
 
