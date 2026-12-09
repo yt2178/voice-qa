@@ -1033,6 +1033,16 @@ async function impAnalyze(env, opts) {
       merge_basis: merged ? "אותה קטגוריה ואותו מנגנון: " + lead.category + "/" + lead.merge_key : null,
       status: "proposed", at: new Date().toISOString(),
     };
+    const existing = props.find((p) => p.status === "proposed" && p.category === lead.category && p.merge_key === lead.merge_key);
+    if (existing) {
+      existing.feedback_ids = [...new Set([...(existing.feedback_ids || []), ...fbs.map((f) => f.id)])];
+      existing.merged_count = existing.feedback_ids.length;
+      existing.evidence = [...new Set([...(existing.evidence || []), ...lead.evidence])].slice(0, 8);
+      existing.updated_at = new Date().toISOString();
+      existing.last_analysis_id = analysisId;
+      created.push(existing);
+      continue;
+    }
     props.unshift(prop); created.push(prop);
     issues.unshift({ id: pid, title: prop.title, category: prop.category, count: fbs.length, confidence: prop.confidence, status: "proposed", at: prop.at });
   }
