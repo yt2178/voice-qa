@@ -1014,6 +1014,7 @@ async function impAnalyze(env, opts) {
   const props = await impGet(env, IMP.props, []);
   const issues = await impGet(env, IMP.issues, []);
   const created = [];
+  const mergedInto = new Set();
   let gi = 0;
   for (const [key, fbs] of groups) {
     const lead = fbs[0].analysis;
@@ -1040,6 +1041,7 @@ async function impAnalyze(env, opts) {
       existing.evidence = [...new Set([...(existing.evidence || []), ...lead.evidence])].slice(0, 8);
       existing.updated_at = new Date().toISOString();
       existing.last_analysis_id = analysisId;
+      mergedInto.add(existing.id);
       created.push(existing);
       continue;
     }
@@ -1048,7 +1050,7 @@ async function impAnalyze(env, opts) {
   }
   const touched = new Set(done.map((f) => f.id));
   for (const p of props) {
-    if (p.status === "proposed" && p.analysis_id !== analysisId && (p.feedback_ids || []).some((id) => touched.has(id))) p.status = "superseded";
+    if (p.status === "proposed" && !mergedInto.has(p.id) && p.analysis_id !== analysisId && (p.feedback_ids || []).some((id) => touched.has(id))) p.status = "superseded";
   }
   await impPut(env, IMP.props, props.slice(0, 80));
   await impPut(env, IMP.issues, issues.slice(0, 80));
